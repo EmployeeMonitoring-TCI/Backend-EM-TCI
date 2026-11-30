@@ -654,24 +654,146 @@ def export_tasks_csv():
         headers={"Content-Disposition": "attachment; filename=Laporan_Tugas.csv"}
     )
 
+def _pdf_safe_text(value: object) -> str:
+    text = str(value or "")
+    for src, dst in (
+        ("\u2014", "-"),
+        ("\u2013", "-"),
+        ("\u2018", "'"),
+        ("\u2019", "'"),
+        ("\u201c", '"'),
+        ("\u201d", '"'),
+        ("\u2022", "*"),
+        ("\u00a0", " "),
+    ):
+        text = text.replace(src, dst)
+    return text.encode("latin-1", "replace").decode("latin-1")
+
+
+class _ReportPDF(FPDF):
+    def header(self):
+        self.set_line_width(0.6)
+        self.rect(7, 7, 196, 283)
+        self.set_line_width(0.2)
+        self.rect(8.5, 8.5, 193, 280)
+        self.set_y(13)
+
+
+def _draw_pdf_table(pdf: FPDF, caption: str, headers: list[tuple[str, int, str]], rows: list[list[str]]) -> None:
+    if pdf.get_y() > 250:
+        pdf.add_page()
+    pdf.set_font("Arial", "B", size=10)
+    pdf.cell(0, 7, txt=_pdf_safe_text(caption), ln=True)  # type: ignore
+
+    def render_header():
+        pdf.set_fill_color(242, 245, 249)
+        pdf.set_font("Arial", "B", size=8)
+        for title, width, _ in headers:
+            pdf.cell(width, 7, txt=_pdf_safe_text(title), border=1, align="C", fill=True)  # type: ignore
+        pdf.ln()
+
+    render_header()
+    pdf.set_font("Arial", size=8)
+    line_h = 5
+    for row in rows:
+        col_lines: list[list[str]] = []
+        for idx, (_, width, _) in enumerate(headers):
+            text = _pdf_safe_text(row[idx] if idx < len(row) else "-")
+            max_chars = max(4, int((width - 3) / 1.85))
+            words = (text or "-").split()
+            lines: list[str] = []
+            cur = ""
+            for w in words:
+                if not cur:
+                    cur = w[:max_chars]
+                elif len(cur) + 1 + len(w) <= max_chars:
+                    cur = f"{cur} {w}"
+                else:
+                    lines.append(cur)
+                    cur = w[:max_chars]
+            if cur:
+                lines.append(cur)
+            col_lines.append(lines or ["-"])
+
+        row_h = max(len(ls) for ls in col_lines) * line_h + 2
+        if pdf.get_y() + row_h > 278:
+            pdf.add_page()
+            render_header()
+            pdf.set_font("Arial", size=8)
+
+        x_start = pdf.get_x()
+        y_start = pdf.get_y()
+        cur_x = x_start
+        for idx, (_, width, align) in enumerate(headers):
+            pdf.rect(cur_x, y_start, width, row_h)
+            for l_idx, line in enumerate(col_lines[idx]):
+                pdf.set_xy(cur_x + 1, y_start + 1 + l_idx * line_h)
+                pdf.cell(width - 2, line_h, txt=line, border=0, align=align)  # type: ignore
+            cur_x += width
+        pdf.set_xy(x_start, y_start + row_h)
+    pdf.ln(4)
+
+
 @router_projects.get("/export/pdf")
 def export_tasks_pdf():
     db = get_db()
-    tasks = [doc.to_dict() for doc in db.collection("tasks").stream()]
-    daily_reports = [doc.to_dict() for doc in db.collection("task_daily_reports").stream()]
+    projects = {
+        doc.id: (doc.to_dict() or {}).get("name", doc.id)
+        for doc in db.collection("projects").stream()
+    }
+    tasks = [doc.to_dict() or {} for doc in db.collection("tasks").stream()]
+    daily_reports = [doc.to_dict() or {} for doc in db.collection("task_daily_reports").stream()]
 
-    pdf = FPDF()
+    pdf = _ReportPDF()
+    pdf.set_margins(12, 13, 12)
+    pdf.set_auto_page_break(auto=True, margin=15)
     pdf.add_page()
-    pdf.set_font("Arial", size=12)
-    pdf.cell(200, 10, txt="Laporan Status Proyek & Tugas", ln=True, align="C") # type: ignore
+    pdf.set_font("Arial", "B", size=13)
+    pdf.cell(0, 8, txt="LAPORAN STATUS PROYEK & TUGAS", ln=True, align="C")  # type: ignore
+    pdf.ln(3)
 
+    task_rows = []
+    idx = 1
     for task in tasks:
-        pdf.cell(200, 10, txt=f"Project: {task.get('projectId', 'N/A')} | Task: {task.get('title', '')} | Status: {task.get('status', '')}", ln=True) # type: ignore
+        if task.get("isArchived"):
+            continue
+        project_label = task.get("projectName") or projects.get(task.get("projectId", ""), "N/A")
+        assignee = task.get("assignedToName") or task.get("departmentName") or "-"
+        task_rows.append([
+            f"{idx}.",
+            str(project_label),
+            str(task.get("title") or "-"),
+            str(assignee),
+            str(task.get("status") or "-"),
+        ])
+        idx += 1
 
-    for report in daily_reports:
-        pdf.cell(200, 10, txt=f"Daily Report: {report.get('employeeName', 'Unknown')} | {report.get('taskTitle', report.get('title', ''))} | {report.get('workDate', '')}", ln=True) # type: ignore
+    _draw_pdf_table(
+        pdf,
+        "Tabel 1. Daftar Proyek & Tugas",
+        [("No.", 10, "C"), ("Proyek", 42, "L"), ("Judul Task", 68, "L"), ("Penerima", 38, "L"), ("Status", 28, "C")],
+        task_rows or [["-", "Belum ada data", "-", "-", "-"]],
+    )
 
-    pdf_bytes = pdf.output(dest="S").encode("latin-1") # type: ignore
+    if daily_reports:
+        report_rows = [
+            [
+                f"{i + 1}.",
+                str(r.get("employeeName") or "Unknown"),
+                str(r.get("taskTitle") or r.get("title") or "-"),
+                str(r.get("workDate") or "-"),
+            ]
+            for i, r in enumerate(daily_reports)
+        ]
+        _draw_pdf_table(
+            pdf,
+            "Tabel 2. Daily Reports",
+            [("No.", 10, "C"), ("Employee", 46, "L"), ("Task", 96, "L"), ("Tanggal", 34, "C")],
+            report_rows,
+        )
+
+    raw_pdf = pdf.output(dest="S")  # type: ignore
+    pdf_bytes = bytes(raw_pdf) if isinstance(raw_pdf, (bytes, bytearray)) else str(raw_pdf).encode("latin-1", "replace")
 
     return Response(
         content=pdf_bytes,
