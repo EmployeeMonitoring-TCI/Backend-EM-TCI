@@ -1,71 +1,91 @@
+import argparse
+from datetime import datetime, timezone
+import getpass
+import logging
 import os
-import requests
+
 import firebase_admin
-from firebase_admin import credentials, auth
+from firebase_admin import auth, credentials
+from sqlalchemy import or_
+from sqlalchemy.exc import SQLAlchemyError
 
-CREDENTIAL_PATH = "serviceAccountKey.json"
+from database import SessionLocal
+from models import User
 
-if not os.path.exists(CREDENTIAL_PATH):
-    raise FileNotFoundError(f"File '{CREDENTIAL_PATH}' tidak ditemukan!")
+logger = logging.getLogger(__name__)
 
-# 1. Inisialisasi Firebase Admin untuk Auth & Mengambil Access Token
-cred = credentials.Certificate(CREDENTIAL_PATH)
-try:
-    firebase_admin.get_app()
-except ValueError:
-    firebase_admin.initialize_app(cred)
 
-def create_hr_account(email, password, full_name):
+def create_hr_account(email: str, password: str, full_name: str) -> str:
     clean_email = email.lower().strip()
-    
+    if not clean_email or "@" not in clean_email:
+        raise ValueError("Alamat email HR tidak valid.")
+    if not full_name.strip():
+        raise ValueError("Nama HR tidak boleh kosong.")
+
     try:
-        # A. Dapatkan atau Buat User di Firebase Auth
+        firebase_admin.get_app()
+    except ValueError:
+        cred_path = os.getenv("GOOGLE_APPLICATION_CREDENTIALS", "serviceAccountKey.json")
+        if os.path.exists(cred_path):
+            firebase_admin.initialize_app(credentials.Certificate(cred_path))
+        else:
+            raise FileNotFoundError(
+                f"File kredensial Firebase '{cred_path}' tidak ditemukan. "
+                "Pastikan serviceAccountKey.json tersedia secara lokal atau set GOOGLE_APPLICATION_CREDENTIALS."
+            )
+
+    created_auth_user = False
+    try:
         try:
             user_record = auth.get_user_by_email(clean_email)
-            user_uid = user_record.uid
-            print(f"🔑 User Auth ditemukan. UID: {user_uid}")
         except auth.UserNotFoundError:
+            if not password:
+                raise ValueError("Password wajib diberikan untuk akun Firebase Auth baru.")
             user_record = auth.create_user(
                 email=clean_email,
                 password=password,
-                display_name=full_name
+                display_name=full_name.strip(),
             )
-            user_uid = user_record.uid
-            print(f"✅ User Auth baru berhasil dibuat. UID: {user_uid}")
+            created_auth_user = True
 
-        # B. Dapatkan Access Token & Project ID dari Service Account
-        access_token = cred.get_access_token().access_token
-        project_id = cred.project_id
+        with SessionLocal() as db:
+            user = db.query(User).filter(
+                or_(User.id == user_record.uid, User.email == clean_email)
+            ).first()
+            if user is None:
+                user = User(id=user_record.uid, uid=user_record.uid)
+                db.add(user)
+            user.full_name = full_name.strip()
+            user.email = clean_email
+            user.role = "hr"
+            user.department_id = "hr"
+            user.status = "approved"
+            user.created_at = user.created_at or datetime.now(timezone.utc)
+            db.commit()
+        return user_record.uid
+    except SQLAlchemyError:
+        if created_auth_user:
+            try:
+                auth.delete_user(user_record.uid)
+            except Exception:
+                logger.exception("Could not remove the newly created Auth account after DB failure.")
+        logger.exception("Could not save HR profile in PostgreSQL.")
+        raise
 
-        # C. Tulis Langsung ke Firestore via REST API (Mem-bypass SDK yang Buggy)
-        url = f"https://firestore.googleapis.com/v1/projects/{project_id}/databases/(default)/documents/users/{user_uid}?updateMask.fieldPaths=uid&updateMask.fieldPaths=fullName&updateMask.fieldPaths=email&updateMask.fieldPaths=role&updateMask.fieldPaths=status&updateMask.fieldPaths=departmentId"
-        
-        headers = {
-            "Authorization": f"Bearer {access_token}",
-            "Content-Type": "application/json"
-        }
-        
-        payload = {
-            "fields": {
-                "uid": {"stringValue": user_uid},
-                "fullName": {"stringValue": full_name},
-                "email": {"stringValue": clean_email},
-                "role": {"stringValue": "hr"},
-                "status": {"stringValue": "approved"},
-                "departmentId": {"stringValue": "hr"}
-            }
-        }
 
-        response = requests.patch(url, json=payload, headers=headers)
+def main():
+    parser = argparse.ArgumentParser(description="Create or synchronize an HR account.")
+    parser.add_argument("--email", required=True)
+    parser.add_argument("--full-name", required=True)
+    args = parser.parse_args()
 
-        if response.status_code == 200:
-            print(f"🎉 SUKSES SANGAT! Dokumen Firestore untuk HR ({clean_email}) berhasil dibuat!")
-            print(f"👉 ID Dokumen: {user_uid}")
-        else:
-            print(f"❌ Gagal Firestore REST API ({response.status_code}): {response.text}")
+    password = os.getenv("HR_INITIAL_PASSWORD", "")
+    if not password:
+        password = getpass.getpass("Password untuk akun Auth baru (kosongkan untuk akun existing): ")
+    uid = create_hr_account(args.email, password, args.full_name)
+    print(f"Profil HR tersimpan di PostgreSQL. UID: {uid}")
 
-    except Exception as e:
-        print(f"❌ Error: {str(e)}")
 
 if __name__ == "__main__":
-    create_hr_account("fiismatunnissa@gmail.com", "Uid35k32!", "Halizah")
+    logging.basicConfig(level=logging.INFO)
+    main()

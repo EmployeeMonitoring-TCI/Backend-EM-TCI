@@ -1,49 +1,54 @@
 from fastapi import APIRouter, HTTPException, BackgroundTasks, Depends
 from pydantic import BaseModel
 from typing import Any, Literal, Optional
-from datetime import datetime
-import firebase_admin
-from firebase_admin import firestore
-from firebase_admin import storage
-from google.cloud import firestore as google_firestore
+from datetime import date, datetime, timezone
+import logging
 import pandas as pd
 from fastapi import UploadFile, File, Form
 from fastapi.responses import Response
 from fpdf import FPDF
-from firestore_db import get_db
+from sqlalchemy import or_
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from database import get_db
+from models import Client, Project, Task, TaskAttachment, TaskDailyReport, User
 from routes.profile import get_current_uid
+from services.user_serializer import user_to_api_dict
 import io
 import uuid
 from services.mailer import send_task_assignment_email
+from services.task_relations import related_tasks
+from services.file_storage import delete_file, read_upload, write_file
 
 router_projects = APIRouter(prefix="/api/projects", tags=["Projects"])
 router_clients = APIRouter(prefix="/api/clients", tags=["Clients"])
 router = APIRouter(prefix="/api/tasks", tags=["Task Management"])
-
-def get_db():
-    app = firebase_admin.get_app()
-    return firestore.client(app=app)
+logger = logging.getLogger(__name__)
 
 
-def get_leader_identity(uid: str = Depends(get_current_uid)) -> dict[str, str]:
-    snapshot = get_db().collection("users").document(uid).get()
-    if not snapshot.exists:
+def get_leader_identity(
+    uid: str = Depends(get_current_uid),
+    db: Session = Depends(get_db),
+) -> dict[str, str]:
+    user = db.query(User).filter(or_(User.id == uid, User.uid == uid)).first()
+    if user is None:
         raise HTTPException(status_code=403, detail="Akun tidak memiliki profil pengguna.")
 
-    profile = snapshot.to_dict() or {}
-    role = str(profile.get("role") or "").strip().lower().replace("_", "-")
+    profile = user.extra_data or {}
+    role = str(user.role or "").strip().lower().replace("_", "-")
     if role not in {"leader", "lead", "lead-department", "hr", "admin"}:
         raise HTTPException(status_code=403, detail="Aksi ini hanya tersedia untuk Leader atau HR.")
 
     return {
         "uid": uid,
         "role": role,
-        "email": str(profile.get("email") or "").strip().lower(),
-        "name": str(profile.get("fullName") or profile.get("name") or profile.get("email") or "Leader").strip(),
+        "email": str(user.email or "").strip().lower(),
+        "name": str(user.full_name or user.email or "Leader").strip(),
         "departmentId": str(
-            profile.get("departmentId")
+            user.department_id
+            or profile.get("departmentId")
             or profile.get("department")
-            or profile.get("departmentName")
             or ""
         ).strip(),
     }
@@ -80,57 +85,253 @@ class LeaderTaskAssignmentRequest(BaseModel):
     rootTaskId: Optional[str] = ""
 
 
-def collect_task_tree(db: Any, initial_tasks: list[Any]) -> list[Any]:
-    task_docs: dict[str, Any] = {}
+def _date_value(value: Optional[str], field_name: str) -> Optional[date]:
+    if not value:
+        return None
+    try:
+        return date.fromisoformat(value[:10])
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=f"Tanggal {field_name} tidak valid.") from error
+
+
+def _task_to_api(task: Task) -> dict[str, Any]:
+    data = dict(task.extra_data or {})
+    data.update(
+        {
+            "id": task.id,
+            "title": task.title or "",
+            "description": task.description or "",
+            "detailTask": task.detail_task or "",
+            "status": task.status or "",
+            "priority": task.priority or "",
+            "startDate": task.start_date.isoformat() if task.start_date else "",
+            "deadline": task.deadline.isoformat() if task.deadline else "",
+            "mandays": str(task.mandays) if task.mandays is not None else "",
+            "endpointApi": task.endpoint_api or "",
+            "internalProduct": task.internal_product or "",
+            "isSharedTask": bool(task.is_shared_task),
+            "projectId": task.project_id or "",
+            "projectName": task.project_name or "",
+            "clientName": task.client_name or "",
+            "departmentId": task.department_id or "",
+            "departmentName": task.department_name or "",
+            "createdByUid": task.created_by_uid or "",
+            "createdByEmail": task.created_by_email or "",
+            "createdByRole": task.created_by_role or "",
+            "assignedByUid": task.assigned_by_uid or "",
+            "assignedByEmail": task.assigned_by_email or "",
+            "assignedToId": task.assigned_to_id or "",
+            "assignedToEmail": task.assigned_to_email or "",
+            "assignedToName": task.assigned_to_name or "",
+            "userId": task.user_id or "",
+            "userEmail": task.user_email or "",
+            "userName": task.user_name or "",
+            "parentTaskId": task.parent_task_id or "",
+            "parentTaskTitle": task.parent_task_title or "",
+            "relatedTaskId": task.related_task_id or "",
+            "relatedTaskTitle": task.related_task_title or "",
+            "rootTaskId": task.root_task_id or "",
+            "sharedTaskGroupId": task.shared_task_group_id or "",
+            "sourceTaskId": task.source_task_id or "",
+            "sourceLeaderEmail": task.source_leader_email or "",
+            "attachments": task.attachments or [],
+            "sharedAssigneeIds": task.shared_assignee_ids or [],
+            "sharedAssignees": task.shared_assignees or [],
+            "createdAt": task.created_at.isoformat() if task.created_at else "",
+        }
+    )
+    return data
+
+
+def _task_from_api(task_id: str, data: dict[str, Any]) -> Task:
+    mapped_fields = {
+        "title", "description", "detailTask", "status", "priority", "startDate",
+        "deadline", "mandays", "endpointApi", "internalProduct", "isSharedTask",
+        "projectId", "projectName", "clientName", "departmentId", "departmentName",
+        "createdByUid", "createdByEmail", "createdByRole", "assignedByUid",
+        "assignedByEmail", "assignedToId", "assignedToEmail", "assignedToName",
+        "userId", "userEmail", "userName", "parentTaskId", "parentTaskTitle",
+        "relatedTaskId", "relatedTaskTitle", "rootTaskId", "sharedTaskGroupId",
+        "sourceTaskId", "sourceLeaderEmail", "attachments", "sharedAssigneeIds",
+        "sharedAssignees", "createdAt", "id",
+    }
+    mandays = data.get("mandays")
+    try:
+        parsed_mandays = int(mandays) if mandays not in (None, "") else None
+    except (TypeError, ValueError) as error:
+        raise HTTPException(status_code=400, detail="Nilai mandays tidak valid.") from error
+
+    return Task(
+        id=task_id,
+        title=data.get("title"),
+        description=data.get("description"),
+        detail_task=data.get("detailTask"),
+        status=data.get("status"),
+        priority=data.get("priority"),
+        start_date=_date_value(data.get("startDate"), "mulai"),
+        deadline=_date_value(data.get("deadline"), "deadline"),
+        mandays=parsed_mandays,
+        endpoint_api=data.get("endpointApi"),
+        internal_product=data.get("internalProduct"),
+        is_shared_task=bool(data.get("isSharedTask")),
+        project_id=data.get("projectId"),
+        project_name=data.get("projectName"),
+        client_name=data.get("clientName"),
+        department_id=data.get("departmentId"),
+        department_name=data.get("departmentName"),
+        created_by_uid=data.get("createdByUid"),
+        created_by_email=data.get("createdByEmail"),
+        created_by_role=data.get("createdByRole"),
+        assigned_by_uid=data.get("assignedByUid"),
+        assigned_by_email=data.get("assignedByEmail"),
+        assigned_to_id=data.get("assignedToId"),
+        assigned_to_email=data.get("assignedToEmail"),
+        assigned_to_name=data.get("assignedToName"),
+        user_id=data.get("userId"),
+        user_email=data.get("userEmail"),
+        user_name=data.get("userName"),
+        parent_task_id=data.get("parentTaskId"),
+        parent_task_title=data.get("parentTaskTitle"),
+        related_task_id=data.get("relatedTaskId"),
+        related_task_title=data.get("relatedTaskTitle"),
+        root_task_id=data.get("rootTaskId"),
+        shared_task_group_id=data.get("sharedTaskGroupId"),
+        source_task_id=data.get("sourceTaskId"),
+        source_leader_email=data.get("sourceLeaderEmail"),
+        attachments=data.get("attachments") or [],
+        shared_assignee_ids=data.get("sharedAssigneeIds") or [],
+        shared_assignees=data.get("sharedAssignees") or [],
+        created_at=datetime.now(timezone.utc),
+        extra_data={key: value for key, value in data.items() if key not in mapped_fields},
+    )
+
+
+def _project_to_api(project: Project) -> dict[str, Any]:
+    data = dict(project.extra_data or {})
+    data.update(
+        {
+            "id": project.id,
+            "name": project.name or "",
+            "clientId": project.client_id or "",
+            "clientName": project.client_name or "",
+            "internalProduct": project.internal_product or "",
+            "picName": project.pic_name or "",
+            "status": project.status or "",
+            "startDate": project.start_date.isoformat() if project.start_date else "",
+            "deadline": project.deadline.isoformat() if project.deadline else "",
+            "createdAt": project.created_at.isoformat() if project.created_at else "",
+        }
+    )
+    return data
+
+
+def _client_to_api(client: Client) -> dict[str, Any]:
+    data = dict(client.extra_data or {})
+    data.update(
+        {
+            "id": client.id,
+            "name": client.name or "",
+            "company": client.company or "",
+            "createdAt": client.created_at.isoformat() if client.created_at else "",
+        }
+    )
+    return data
+
+
+def _daily_report_to_api(report: TaskDailyReport) -> dict[str, Any]:
+    data = dict(report.extra_data or {})
+    data.update(
+        {
+            "id": report.id,
+            "taskId": report.task_id or "",
+            "rootTaskId": report.root_task_id or "",
+            "taskTitle": report.task_title or "",
+            "projectId": report.project_id or "",
+            "projectName": report.project_name or "",
+            "employeeId": report.employee_id or "",
+            "employeeName": report.employee_name or "",
+            "employeeEmail": report.employee_email or "",
+            "workDate": report.work_date.isoformat() if report.work_date else "",
+            "description": report.description or "",
+            "submittedAt": report.submitted_at.isoformat() if report.submitted_at else "",
+        }
+    )
+    return data
+
+
+def _find_user(db: Session, user_id: str) -> Optional[User]:
+    return db.query(User).filter(or_(User.id == user_id, User.uid == user_id)).first()
+
+
+def _commit_or_503(db: Session, message: str) -> None:
+    try:
+        db.commit()
+    except SQLAlchemyError as error:
+        db.rollback()
+        logger.exception("PostgreSQL task operation failed.")
+        raise HTTPException(status_code=503, detail=message) from error
+
+
+def collect_task_tree(db: Session, initial_tasks: list[Task]) -> list[Task]:
+    task_docs: dict[str, Task] = {}
     pending = list(initial_tasks)
 
     while pending:
-        task_doc = pending.pop()
-        if task_doc.id in task_docs:
+        task = pending.pop()
+        if task.id in task_docs:
             continue
-        task_docs[task_doc.id] = task_doc
-        for field in ("parentTaskId", "rootTaskId"):
-            pending.extend(
-                child
-                for child in db.collection("tasks").where(field, "==", task_doc.id).stream()
-                if child.id not in task_docs
-            )
+        task_docs[task.id] = task
+        pending.extend(
+            child
+            for child in db.query(Task).filter(
+                or_(Task.parent_task_id == task.id, Task.root_task_id == task.id)
+            ).all()
+            if child.id not in task_docs
+        )
 
     return list(task_docs.values())
 
 
-def archive_task_docs(db: Any, task_docs: list[Any], identity: dict[str, str]) -> int:
+def archive_task_docs(db: Session, task_docs: list[Task], identity: dict[str, str]) -> int:
     active_docs = [
-        task_doc
-        for task_doc in task_docs
-        if not (task_doc.to_dict() or {}).get("isArchived")
+        task
+        for task in task_docs
+        if not (task.extra_data or {}).get("isArchived")
     ]
-    for offset in range(0, len(active_docs), 450):
-        batch = db.batch()
-        for task_doc in active_docs[offset : offset + 450]:
-            batch.update(task_doc.reference, {
+    for task in active_docs:
+        extra_data = dict(task.extra_data or {})
+        extra_data.update(
+            {
                 "isArchived": True,
-                "archivedAt": google_firestore.SERVER_TIMESTAMP,
+                "archivedAt": datetime.now(timezone.utc).isoformat(),
                 "archivedByUid": identity["uid"],
                 "archivedByEmail": identity["email"],
                 "archivedByName": identity["name"],
-            })
-        batch.commit()
+            }
+        )
+        task.extra_data = extra_data
     return len(active_docs)
+
+
+def validate_task_archive_scope(task_docs: list[Task], identity: dict[str, str]) -> None:
+    if identity["role"] in {"admin", "hr", "leader"}:
+        return
+    department_id = identity["departmentId"]
+    if not department_id or any(task.department_id != department_id for task in task_docs):
+        raise HTTPException(status_code=403, detail="Task hanya dapat diarsipkan dalam departemen Anda.")
 
 
 @router.post("/leader-assignment")
 def create_leader_assignment(
     req: LeaderTaskAssignmentRequest,
     identity: dict[str, str] = Depends(get_leader_identity),
+    db: Session = Depends(get_db),
 ):
     if not req.title.strip() or not req.description.strip() or not req.projectId.strip():
         raise HTTPException(status_code=400, detail="Judul, brief, dan project wajib diisi.")
 
-    db = get_db()
-    project_ref = db.collection("projects").document(req.projectId.strip())
-    project_snapshot = project_ref.get()
-    if not project_snapshot.exists or (project_snapshot.to_dict() or {}).get("isArchived"):
+    project_record = db.query(Project).filter(Project.id == req.projectId.strip()).first()
+    if project_record is None or (project_record.extra_data or {}).get("isArchived"):
         raise HTTPException(status_code=404, detail="Project tidak ditemukan atau sudah diarsipkan.")
 
     department_id = (req.departmentId or "").strip()
@@ -152,8 +353,8 @@ def create_leader_assignment(
             raise HTTPException(status_code=400, detail="Penerima utama harus menjadi employee pertama dalam daftar.")
         assigned_to_id = employee_ids[0]
         for employee_id in employee_ids:
-            employee_snapshot = db.collection("users").document(employee_id).get()
-            assigned_employee = employee_snapshot.to_dict() if employee_snapshot.exists else None
+            assigned_user = _find_user(db, employee_id)
+            assigned_employee = user_to_api_dict(assigned_user) if assigned_user else None
             employee_role = str((assigned_employee or {}).get("role") or "").strip().lower().replace("_", "-")
             employee_email = str((assigned_employee or {}).get("email") or "").strip().lower()
             if employee_role not in {"employee", "karyawan", "staff"} or not employee_email:
@@ -181,14 +382,15 @@ def create_leader_assignment(
                     or employee_department_id
                 ).strip(),
             })
-        employee = db.collection("users").document(assigned_to_id).get().to_dict() or {}
+        employee_user = _find_user(db, assigned_to_id)
+        employee = user_to_api_dict(employee_user) if employee_user else {}
         assigned_to_email = str(employee.get("email") or "").strip().lower()
     else:
         department_lead_id = (req.departmentLeadId or "").strip()
         if not department_lead_id:
             raise HTTPException(status_code=400, detail="Penerima Lead Department atau Leader wajib dipilih.")
-        lead_snapshot = db.collection("users").document(department_lead_id).get()
-        department_lead = lead_snapshot.to_dict() if lead_snapshot.exists else None
+        lead_user = _find_user(db, department_lead_id)
+        department_lead = user_to_api_dict(lead_user) if lead_user else None
         lead_role = str((department_lead or {}).get("role") or "").strip().lower().replace("_", "-")
         if lead_role not in {"leader", "lead", "lead-department"}:
             raise HTTPException(status_code=400, detail="Penerima harus merupakan akun Leader atau Lead Department terdaftar.")
@@ -217,8 +419,8 @@ def create_leader_assignment(
     if len(employees) > 5:
         raise HTTPException(status_code=400, detail="Maksimal 5 employee dapat menerima satu task.")
 
-    project = project_snapshot.to_dict() or {}
-    task_ref = db.collection("tasks").document()
+    project = _project_to_api(project_record)
+    task_id = uuid.uuid4().hex
     task_data = {
         "title": req.title.strip(),
         "detailTask": (req.detailTask or "").strip(),
@@ -251,7 +453,7 @@ def create_leader_assignment(
         "assignedByEmail": identity["email"],
         "sourceLeaderEmail": identity["email"],
         "attachments": [],
-        "createdAt": google_firestore.SERVER_TIMESTAMP,
+        "createdAt": datetime.now(timezone.utc).isoformat(),
     }
     if req.assignmentType == "employee":
         task_data.update({
@@ -263,20 +465,24 @@ def create_leader_assignment(
             "userEmail": assigned_to_email,
             "assignedEmployees": employees,
             "assignedEmployeeIds": [assigned_employee["id"] for assigned_employee in employees],
-            "rootTaskId": task_ref.id,
+            "rootTaskId": task_id,
         })
     else:
         task_data["departmentLeadEmail"] = str((department_lead or {}).get("email") or "").strip().lower()
 
     related_task_id = (req.relatedTaskId or req.parentTaskId or "").strip()
     if related_task_id:
-        related_snapshot = db.collection("tasks").document(related_task_id).get()
-        if not related_snapshot.exists or (related_snapshot.to_dict() or {}).get("isArchived"):
+        related_task = db.query(Task).filter(Task.id == related_task_id).first()
+        if related_task is None or (related_task.extra_data or {}).get("isArchived"):
             raise HTTPException(status_code=404, detail="Task yang direlasikan tidak ditemukan atau sudah diarsipkan.")
-        related_task = related_snapshot.to_dict() or {}
+        if (
+            identity["role"] == "lead-department"
+            and related_task.department_id != identity["departmentId"]
+        ):
+            raise HTTPException(status_code=403, detail="Task terkait harus berasal dari departemen Anda.")
         task_data["relatedTaskId"] = related_task_id
         task_data["relatedTaskTitle"] = str(
-            related_task.get("title") or req.relatedTaskTitle or req.parentTaskTitle or ""
+            related_task.title or req.relatedTaskTitle or req.parentTaskTitle or ""
         ).strip()
 
     employee_task_ids = []
@@ -294,16 +500,15 @@ def create_leader_assignment(
         if is_shared_task:
             task_data.update({
                 "isSharedTask": True,
-                "sharedTaskGroupId": task_ref.id,
+                "sharedTaskGroupId": task_id,
                 "sharedAssignees": shared_assignees,
                 "sharedAssigneeIds": shared_assignee_ids,
             })
-        employee_task_ids.append({"employeeId": employees[0]["id"], "taskId": task_ref.id})
+        employee_task_ids.append({"employeeId": employees[0]["id"], "taskId": task_id})
         if is_shared_task:
-            batch = db.batch()
-            batch.set(task_ref, task_data)
+            db.add(_task_from_api(task_id, task_data))
             for assigned_employee in employees[1:]:
-                employee_task_ref = db.collection("tasks").document()
+                employee_task_id = uuid.uuid4().hex
                 employee_task_data = dict(task_data)
                 employee_task_data.pop("assignmentType", None)
                 employee_task_data.update({
@@ -316,56 +521,61 @@ def create_leader_assignment(
                     "assignedEmployees": [assigned_employee],
                     "departmentId": assigned_employee["departmentId"],
                     "departmentName": assigned_employee["departmentName"],
-                    "parentTaskId": task_ref.id,
+                    "parentTaskId": task_id,
                     "parentTaskTitle": task_data["title"],
-                    "rootTaskId": task_ref.id,
-                    "sourceTaskId": task_ref.id,
+                    "rootTaskId": task_id,
+                    "sourceTaskId": task_id,
                     "isSharedTask": True,
-                    "sharedTaskGroupId": task_ref.id,
+                    "sharedTaskGroupId": task_id,
                     "sharedAssignees": shared_assignees,
                     "sharedAssigneeIds": shared_assignee_ids,
                 })
-                batch.set(employee_task_ref, employee_task_data)
+                db.add(_task_from_api(employee_task_id, employee_task_data))
                 employee_task_ids.append({
                     "employeeId": assigned_employee["id"],
-                    "taskId": employee_task_ref.id,
+                    "taskId": employee_task_id,
                 })
-            batch.commit()
         else:
-            task_ref.set(task_data)
+            db.add(_task_from_api(task_id, task_data))
+        _commit_or_503(db, "Task belum dapat disimpan ke PostgreSQL.")
         return {
             "status": "success",
-            "taskId": task_ref.id,
+            "taskId": task_id,
             "employeeTaskIds": employee_task_ids,
         }
 
-    task_ref.set(task_data)
-    return {"status": "success", "taskId": task_ref.id}
+    db.add(_task_from_api(task_id, task_data))
+    _commit_or_503(db, "Task belum dapat disimpan ke PostgreSQL.")
+    return {"status": "success", "taskId": task_id}
 
 
 @router_projects.patch("/{project_id}/archive")
 def archive_project(
     project_id: str,
     identity: dict[str, str] = Depends(get_leader_identity),
+    db: Session = Depends(get_db),
 ):
-    db = get_db()
-    project_ref = db.collection("projects").document(project_id)
-    project_snapshot = project_ref.get()
-    if not project_snapshot.exists:
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if project is None:
         raise HTTPException(status_code=404, detail="Project tidak ditemukan.")
-    if (project_snapshot.to_dict() or {}).get("isArchived"):
+    if (project.extra_data or {}).get("isArchived"):
         return {"status": "success", "archivedTaskCount": 0}
 
-    project_tasks = list(db.collection("tasks").where("projectId", "==", project_id).stream())
+    project_tasks = db.query(Task).filter(Task.project_id == project_id).all()
     task_docs = collect_task_tree(db, project_tasks)
     archived_task_count = archive_task_docs(db, task_docs, identity)
-    project_ref.update({
-        "isArchived": True,
-        "archivedAt": google_firestore.SERVER_TIMESTAMP,
-        "archivedByUid": identity["uid"],
-        "archivedByEmail": identity["email"],
-        "archivedByName": identity["name"],
-    })
+    extra_data = dict(project.extra_data or {})
+    extra_data.update(
+        {
+            "isArchived": True,
+            "archivedAt": datetime.now(timezone.utc).isoformat(),
+            "archivedByUid": identity["uid"],
+            "archivedByEmail": identity["email"],
+            "archivedByName": identity["name"],
+        }
+    )
+    project.extra_data = extra_data
+    _commit_or_503(db, "Project belum dapat diarsipkan.")
     return {"status": "success", "archivedTaskCount": archived_task_count}
 
 
@@ -373,14 +583,16 @@ def archive_project(
 def archive_task(
     task_id: str,
     identity: dict[str, str] = Depends(get_leader_identity),
+    db: Session = Depends(get_db),
 ):
-    db = get_db()
-    task_snapshot = db.collection("tasks").document(task_id).get()
-    if not task_snapshot.exists:
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if task is None:
         raise HTTPException(status_code=404, detail="Task tidak ditemukan.")
 
-    task_docs = collect_task_tree(db, [task_snapshot])
+    task_docs = collect_task_tree(db, [task])
+    validate_task_archive_scope(task_docs, identity)
     archived_task_count = archive_task_docs(db, task_docs, identity)
+    _commit_or_503(db, "Task belum dapat diarsipkan.")
     return {"status": "success", "archivedTaskCount": archived_task_count}
 
 # --- Pydantic Schemas ---
@@ -415,38 +627,45 @@ class UpdateTaskStatusRequest(BaseModel):
 # --- Endpoints ---
 
 @router_clients.post("/create")
-def create_client(req: CreateClientRequest):
+def create_client(
+    req: CreateClientRequest,
+    identity: dict[str, str] = Depends(get_leader_identity),
+    db: Session = Depends(get_db),
+):
     if not req.name.strip() or not req.company.strip():
         raise HTTPException(status_code=400, detail="Nama PIC dan nama perusahaan wajib diisi.")
 
-    db = get_db()
-    client_ref = db.collection("clients").document()
-    client_ref.set({
-        "name": req.name.strip(),
-        "company": req.company.strip(),
-        "createdAt": google_firestore.SERVER_TIMESTAMP,
-    })
+    client_id = uuid.uuid4().hex
+    db.add(
+        Client(
+            id=client_id,
+            name=req.name.strip(),
+            company=req.company.strip(),
+            created_at=datetime.now(timezone.utc),
+        )
+    )
+    _commit_or_503(db, "Client belum dapat disimpan ke PostgreSQL.")
 
     return {
         "status": "success",
         "message": "Client baru berhasil dibuat.",
-        "clientId": client_ref.id,
+        "clientId": client_id,
     }
 
 @router_clients.delete("/{client_id}")
 def delete_client(
     client_id: str,
     identity: dict[str, str] = Depends(get_leader_identity),
+    db: Session = Depends(get_db),
 ):
-    db = get_db()
-    client_ref = db.collection("clients").document(client_id)
-    if not client_ref.get().exists:
+    client = db.query(Client).filter(Client.id == client_id).first()
+    if client is None:
         raise HTTPException(status_code=404, detail="Client tidak ditemukan.")
 
+    active_projects = db.query(Project).filter(Project.client_id == client_id).all()
     active_projects = [
-        project
-        for project in db.collection("projects").where("clientId", "==", client_id).stream()
-        if not (project.to_dict() or {}).get("isArchived")
+        project for project in active_projects
+        if not (project.extra_data or {}).get("isArchived")
     ]
     if active_projects:
         raise HTTPException(
@@ -454,84 +673,110 @@ def delete_client(
             detail=f"Client masih digunakan oleh {len(active_projects)} project aktif.",
         )
 
-    client_ref.delete()
+    db.delete(client)
+    _commit_or_503(db, "Client belum dapat dihapus dari PostgreSQL.")
     return {"status": "success", "message": "Client berhasil dihapus."}
 
 @router_projects.post("/create")
-def create_project(req: CreateProjectRequest):
+def create_project(
+    req: CreateProjectRequest,
+    identity: dict[str, str] = Depends(get_leader_identity),
+    db: Session = Depends(get_db),
+):
     if not req.name.strip() or not req.clientId.strip() or not req.deadline.strip():
         raise HTTPException(status_code=400, detail="Nama project, client, dan deadline wajib diisi.")
 
-    db = get_db()
-    project_ref = db.collection("projects").document()
-    project_ref.set({
-        "name": req.name.strip(),
-        "clientId": req.clientId.strip(),
-        "clientName": req.clientName.strip(),
-        "internalProduct": req.internalProduct.strip(),
-        "picName": req.picName.strip(),
-        "startDate": req.startDate.strip() if req.startDate else "",
-        "deadline": req.deadline.strip(),
-        "status": req.status or "PLANNING",
-        "createdAt": google_firestore.SERVER_TIMESTAMP,
-    })
+    start_date = _date_value(req.startDate, "mulai") if req.startDate else None
+    deadline = _date_value(req.deadline, "deadline")
+    project_id = uuid.uuid4().hex
+    db.add(
+        Project(
+            id=project_id,
+            name=req.name.strip(),
+            client_id=req.clientId.strip(),
+            client_name=req.clientName.strip(),
+            internal_product=req.internalProduct.strip(),
+            pic_name=req.picName.strip(),
+            start_date=start_date,
+            deadline=deadline,
+            status=req.status or "PLANNING",
+            created_at=datetime.now(timezone.utc),
+        )
+    )
+    _commit_or_503(db, "Project belum dapat disimpan ke PostgreSQL.")
 
     return {
         "status": "success",
         "message": "Project baru berhasil dibuat.",
-        "projectId": project_ref.id,
+        "projectId": project_id,
     }
 
 @router.post("/create")
-def create_task(req: CreateTaskRequest, background_tasks: BackgroundTasks):
+def create_task(
+    req: CreateTaskRequest,
+    background_tasks: BackgroundTasks,
+    uid: str = Depends(get_current_uid),
+    db: Session = Depends(get_db),
+):
     """
     Endpoint untuk Karyawan mendaftarkan tugas baru di hari itu
     """
     if not req.title.strip() or not req.description.strip():
         raise HTTPException(status_code=400, detail="Judul dan deskripsi tugas wajib diisi.")
 
-    db = get_db()
-    task_ref = db.collection("tasks").document()
-    
-    # Format tanggal hari ini (YYYY-MM-DD)
-    today_str = datetime.now().strftime("%Y-%m-%d")
-    
-    task_data = {
-        "title": req.title.strip(),
-        "description": req.description.strip(),
-        "userEmail": req.userEmail.lower().strip(),
-        "userId": req.userId,
-        "userName": req.userName,
-        "date": today_str,
-        "status": "PENDING",  # Status awal: PENDING (Belum Dimulai)
-        "startTime": None,
-        "endTime": None,
-        "durationMinutes": 0,
-        "createdAt": google_firestore.SERVER_TIMESTAMP,
-    }
-    
-    task_ref.set(task_data)
+    user = _find_user(db, uid)
+    if user is None:
+        raise HTTPException(status_code=403, detail="Akun tidak memiliki profil pengguna.")
+    if req.userId and req.userId not in {uid, user.id, user.uid}:
+        raise HTTPException(status_code=403, detail="Task hanya dapat dibuat untuk akun Anda.")
 
-    if req.userEmail and "@" in req.userEmail:
+    task_id = uuid.uuid4().hex
+    created_at = datetime.now(timezone.utc)
+    db.add(
+        Task(
+            id=task_id,
+            title=req.title.strip(),
+            description=req.description.strip(),
+            user_email=str(user.email or "").lower().strip(),
+            user_id=uid,
+            user_name=user.full_name or req.userName,
+            status="PENDING",
+            created_at=created_at,
+            extra_data={
+                "date": created_at.date().isoformat(),
+                "startTime": None,
+                "endTime": None,
+                "durationMinutes": 0,
+            },
+        )
+    )
+    _commit_or_503(db, "Task belum dapat disimpan ke PostgreSQL.")
+
+    if user.email and "@" in user.email:
         background_tasks.add_task(
             send_task_assignment_email,
-            task_id=task_ref.id,
+            task_id=task_id,
             task_title=req.title.strip(),
             task_description=req.description.strip(),
-            assigned_to_email=req.userEmail.lower().strip(),
-            assigned_to_name=req.userName or "Karyawan",
+            assigned_to_email=user.email.lower().strip(),
+            assigned_to_name=user.full_name or req.userName or "Karyawan",
             assigned_by_name="Leader",
         )
 
     return {
         "status": "success",
         "message": "Tugas berhasil dibuat!",
-        "taskId": task_ref.id
+        "taskId": task_id
     }
 
 
 @router.patch("/{task_id}/status")
-def update_task_status(task_id: str, req: UpdateTaskStatusRequest):
+def update_task_status(
+    task_id: str,
+    req: UpdateTaskStatusRequest,
+    uid: str = Depends(get_current_uid),
+    db: Session = Depends(get_db),
+):
     """
     Endpoint untuk mengupdate status pengerjaan beserta rentang waktu (startTime / endTime)
     """
@@ -542,26 +787,48 @@ def update_task_status(task_id: str, req: UpdateTaskStatusRequest):
             detail=f"Status tidak valid. Pilih salah satu dari: {', '.join(valid_statuses)}"
         )
 
-    db = get_db()
-    task_ref = db.collection("tasks").document(task_id)
-    task_doc = task_ref.get()
-
-    if not task_doc.exists:
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if task is None:
         raise HTTPException(status_code=404, detail="Tugas tidak ditemukan.")
+    actor = _find_user(db, uid)
+    if actor is None:
+        raise HTTPException(status_code=403, detail="Akun tidak memiliki profil pengguna.")
+    role = str(actor.role or "").strip().lower().replace("_", "-")
+    if role in {"admin", "hr"}:
+        pass
+    elif role in {"leader", "lead", "lead-department"}:
+        if not actor.department_id or actor.department_id != task.department_id:
+            raise HTTPException(status_code=403, detail="Task hanya dapat diperbarui dalam departemen Anda.")
+    elif uid not in {
+        task.user_id,
+        task.assigned_to_id,
+        task.created_by_uid,
+        task.assigned_by_uid,
+        *(task.shared_assignee_ids or []),
+    } and (actor.email or "").lower() not in {
+        (task.user_email or "").lower(),
+        (task.assigned_to_email or "").lower(),
+    }:
+        raise HTTPException(status_code=403, detail="Anda tidak memiliki akses ke task ini.")
 
-    update_payload = {
-        "status": req.status,
-        "updatedAt": google_firestore.SERVER_TIMESTAMP
-    }
-
+    task.status = req.status
+    extra_data = dict(task.extra_data or {})
+    extra_data["updatedAt"] = datetime.now(timezone.utc).isoformat()
     if req.startTime:
-        update_payload["startTime"] = req.startTime
+        extra_data["startTime"] = req.startTime
     if req.endTime:
-        update_payload["endTime"] = req.endTime
+        extra_data["endTime"] = req.endTime
     if req.durationMinutes is not None:
-        update_payload["durationMinutes"] = req.durationMinutes
-
-    task_ref.update(update_payload)
+        extra_data["durationMinutes"] = req.durationMinutes
+    task.extra_data = extra_data
+    if req.status == "COMPLETED":
+        for related_task in related_tasks(task, db):
+            if related_task.id != task.id:
+                related_task.status = "COMPLETED"
+                related_extra_data = dict(related_task.extra_data or {})
+                related_extra_data["updatedAt"] = extra_data["updatedAt"]
+                related_task.extra_data = related_extra_data
+    _commit_or_503(db, "Status task belum dapat diperbarui.")
 
     return {
         "status": "success",
@@ -572,37 +839,79 @@ def update_task_status(task_id: str, req: UpdateTaskStatusRequest):
 async def upload_attachment(
     task_id: str = Form(...),
     file: UploadFile = File(...),
+    uid: str = Depends(get_current_uid),
+    db: Session = Depends(get_db),
 ):
     if not task_id.strip() or not file.filename:
         raise HTTPException(status_code=400, detail="Task dan file wajib diisi.")
 
+    task = db.query(Task).filter(Task.id == task_id.strip()).first()
+    if task is None:
+        raise HTTPException(status_code=404, detail="Task tidak ditemukan.")
+    actor = _find_user(db, uid)
+    if actor is None:
+        raise HTTPException(status_code=403, detail="Akun tidak memiliki profil pengguna.")
+    role = str(actor.role or "").strip().lower().replace("_", "-")
+    if role not in {"admin", "hr"} and (
+        uid not in {
+            task.user_id,
+            task.assigned_to_id,
+            task.created_by_uid,
+            task.assigned_by_uid,
+            *(task.shared_assignee_ids or []),
+        }
+        and (actor.email or "").lower() not in {
+            (task.user_email or "").lower(),
+            (task.assigned_to_email or "").lower(),
+        }
+    ):
+        raise HTTPException(status_code=403, detail="Anda tidak memiliki akses ke task ini.")
+    content = await read_upload(file)
+    last_order = db.query(TaskAttachment.sort_order).filter(
+        TaskAttachment.task_id == task.id
+    ).order_by(TaskAttachment.sort_order.desc()).first()
+    attachment_id = uuid.uuid4().hex
+    file_url = f"/api/task-attachments/{attachment_id}"
+    mime_type = file.content_type or "application/octet-stream"
+    attachment = TaskAttachment(
+        id=attachment_id,
+        task_id=task.id,
+        sort_order=(last_order[0] if last_order else 0) + 1,
+        name=file.filename[:255],
+        mime_type=mime_type,
+        url=file_url,
+        size_bytes=len(content),
+        added_by=(actor.email or uid),
+        created_at=datetime.now(timezone.utc),
+    )
+    write_file(attachment_id, content)
+    attachments = list(task.attachments or [])
+    attachments.append(
+        {
+            "attachmentId": attachment_id,
+            "name": file.filename,
+            "mimeType": mime_type,
+            "sizeBytes": len(content),
+            "url": file_url,
+            "downloadUrl": file_url,
+        }
+    )
+    task.attachments = attachments
+    db.add(attachment)
     try:
-        bucket = storage.bucket()
-        safe_name = "".join(char if char.isalnum() or char in ".-_" else "_" for char in file.filename)
-        object_path = f"tasks/{task_id}/{uuid.uuid4().hex}_{safe_name}"
-        blob = bucket.blob(object_path)
-        blob.upload_from_file(
-            file.file,
-            content_type=file.content_type or "application/octet-stream",
-        )
-
-        download_token = uuid.uuid4().hex
-        blob.metadata = {"firebaseStorageDownloadTokens": download_token}
-        blob.patch()
-
-        file_url = (
-            f"https://firebasestorage.googleapis.com/v0/b/{bucket.name}/o/"
-            f"{object_path.replace('/', '%2F')}?alt=media&token={download_token}"
-        )
-        return {"status": "success", "fileUrl": file_url, "fileName": file.filename}
-    except Exception as error:
-        raise HTTPException(status_code=500, detail=f"Upload Firebase gagal: {error}") from error
+        _commit_or_503(db, "Metadata lampiran belum dapat disimpan ke PostgreSQL.")
+    except Exception:
+        delete_file(attachment_id)
+        raise
+    return {"status": "success", "fileUrl": file_url, "fileName": file.filename}
 
 @router_projects.get("/export/csv")
-def export_tasks_csv():
-    db = get_db()
-    tasks = [doc.to_dict() for doc in db.collection("tasks").stream()]
-    daily_reports = [doc.to_dict() for doc in db.collection("task_daily_reports").stream()]
+def export_tasks_csv(
+    identity: dict[str, str] = Depends(get_leader_identity),
+    db: Session = Depends(get_db),
+):
+    tasks = [_task_to_api(task) for task in db.query(Task).all()]
+    daily_reports = [_daily_report_to_api(report) for report in db.query(TaskDailyReport).all()]
 
     export_rows = []
 
@@ -735,14 +1044,16 @@ def _draw_pdf_table(pdf: FPDF, caption: str, headers: list[tuple[str, int, str]]
 
 
 @router_projects.get("/export/pdf")
-def export_tasks_pdf():
-    db = get_db()
+def export_tasks_pdf(
+    identity: dict[str, str] = Depends(get_leader_identity),
+    db: Session = Depends(get_db),
+):
     projects = {
-        doc.id: (doc.to_dict() or {}).get("name", doc.id)
-        for doc in db.collection("projects").stream()
+        project.id: project.name or project.id
+        for project in db.query(Project).all()
     }
-    tasks = [doc.to_dict() or {} for doc in db.collection("tasks").stream()]
-    daily_reports = [doc.to_dict() or {} for doc in db.collection("task_daily_reports").stream()]
+    tasks = [_task_to_api(task) for task in db.query(Task).all()]
+    daily_reports = [_daily_report_to_api(report) for report in db.query(TaskDailyReport).all()]
 
     pdf = _ReportPDF()
     pdf.set_margins(12, 13, 12)

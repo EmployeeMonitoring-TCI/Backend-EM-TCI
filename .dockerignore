@@ -2,6 +2,8 @@
 .env
 .env.*
 serviceAccountKey.json
+firebase-key.json
+scripts/migration/
 venv/
 __pycache__/
 *.py[cod]

@@ -1,27 +1,30 @@
-import base64
 import datetime
 import io
-import os
-import random
+import logging
+import re
+import secrets
+import uuid
 
-import firebase_admin
 import numpy as np
 import face_recognition
 from PIL import Image, ImageEnhance, ImageOps
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, EmailStr
 from typing import Optional
 
-from firebase_admin import firestore, auth as firebase_auth
+from firebase_admin import auth as firebase_auth
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
-from google.cloud.firestore_v1.base_query import FieldFilter
+from database import get_db
+from models import OtpCode, User
+from routes.profile import get_current_uid
+from services.file_storage import decode_image, delete_file, encode_jpeg, file_path, write_file
 from services.whatsapp import send_whatsapp_message
 
 router = APIRouter(prefix="/api/face", tags=["Face Management"])
-
-def get_db():
-    app = firebase_admin.get_app()
-    return firestore.client(app=app)
+logger = logging.getLogger(__name__)
 
 
 # --- Pydantic Schemas ---
@@ -46,14 +49,7 @@ def convert_and_resize_base64(base64_str: str) -> Image.Image:
     if not base64_str:
         raise HTTPException(status_code=400, detail="Data foto tidak ditemukan.")
     try:
-        if "," in base64_str:
-            base64_str = base64_str.split(",")[1]
-        base64_str = base64_str.strip()
-        missing_padding = len(base64_str) % 4
-        if missing_padding:
-            base64_str += '=' * (4 - missing_padding)
-
-        image_bytes = base64.b64decode(base64_str)
+        image_bytes = decode_image(base64_str)
         pil_image = ImageOps.exif_transpose(Image.open(io.BytesIO(image_bytes))).convert('RGB')
 
         max_size = 1200
@@ -85,19 +81,17 @@ def detect_and_encode_face(pil_image: Image.Image):
 
 
 
-def generate_auto_employee_id(db) -> str:
-    users_ref = db.collection("users")
-    docs = users_ref.get()
-    next_number = len(docs) + 1
+def generate_auto_employee_id(db: Session) -> str:
+    next_number = db.query(User).count() + 1
     return f"TCI-{next_number:02d}"
 
 
 # --- Endpoints ---
 
 @router.post("/request-registration")
-def request_registration(req: RegistrationRequest):
+def request_registration(req: RegistrationRequest, db: Session = Depends(get_db)):
     """
-    1. Registrasi Akun Firebase Auth & Firestore
+    1. Registrasi Akun Firebase Auth & PostgreSQL
     2. Ekstraksi Biometrik Wajah (Face Encoding)
     3. Generasi Kode OTP WhatsApp (Status awal: 'unverified')
     """
@@ -108,15 +102,7 @@ def request_registration(req: RegistrationRequest):
     clean_phone = req.phone.strip().replace(" ", "").replace("-", "").lstrip("0")
     full_phone = f"{req.countryCode.strip()}{clean_phone}"
     
-    db = get_db()
-
-    # 1. Cek Email Duplikat di Firestore
-    existing_user = (
-        db.collection("users")
-        .where(filter=FieldFilter("email", "==", clean_email))
-        .limit(1)
-        .get()
-    )
+    existing_user = db.query(User.id).filter(User.email == clean_email).first()
     if existing_user:
         raise HTTPException(
             status_code=400, 
@@ -133,11 +119,11 @@ def request_registration(req: RegistrationRequest):
     auto_emp_id = generate_auto_employee_id(db)
 
     # 4. Generate OTP WhatsApp & Tanggal Expired (5 Menit)
-    otp_code = str(random.randint(100000, 999999))
+    otp_code = str(secrets.randbelow(900000) + 100000)
     now = datetime.datetime.now(datetime.timezone.utc)
     expires_at = now + datetime.timedelta(minutes=5)
 
-    # 5. Buat Akun Firebase Auth & Ambil UID
+    # 5. Firebase Auth remains the identity provider.
     try:
         user_record = firebase_auth.create_user(
             email=clean_email,
@@ -151,32 +137,62 @@ def request_registration(req: RegistrationRequest):
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Gagal membuat akun autentikasi: {str(e)}")
 
-    # 6. Simpan Dokumen Terpadu ke Firestore (Status: 'unverified')
-    db.collection("users").document(user_uid).set({
-        "uid": user_uid,
-        "fullName": req.fullName.strip(),
-        "employeeId": auto_emp_id,
-        "email": clean_email,
-        "phone": full_phone,
-        "departmentId": req.departmentId,
-        "role": role,
-        "status": "unverified",               # Belum lolos OTP WhatsApp
-        "isPhoneVerified": False,
-        "otpCode": otp_code,                  # Kode OTP disimpan di dokumen yang sama
-        "otpExpiresAt": expires_at.isoformat(),
-        "face_encoding": encoding_list,
-        "face_registered": True,
-        "createdAt": now.isoformat(),
-    })
+    face_file_id = uuid.uuid4().hex
+    face_photo_url = f"/api/face/photos/{user_uid}/{face_file_id}"
+    try:
+        write_file(face_file_id, encode_jpeg(pil_image))
+    except Exception:
+        try:
+            firebase_auth.delete_user(user_uid)
+        except Exception:
+            logger.exception("Could not roll back Firebase Auth account after face photo storage failed.")
+        raise
 
-    # Simpan salinan OTP pada koleksi yang dipakai endpoint verifikasi/resend.
-    db.collection("otp_codes").document(user_uid).set({
-        "userId": user_uid,
-        "phoneNumber": full_phone,
-        "otpCode": otp_code,
-        "expiresAt": expires_at.isoformat(),
-        "createdAt": now.isoformat(),
-    })
+    registered_user = User(
+            id=user_uid,
+            uid=user_uid,
+            full_name=req.fullName.strip(),
+            employee_id=auto_emp_id,
+            email=clean_email,
+            phone=full_phone,
+            department_id=req.departmentId,
+            role=role,
+            status="unverified",
+            is_phone_verified=False,
+            otp_code=otp_code,
+            otp_expires_at=expires_at,
+            face_encoding=encoding_list,
+            face_registered=True,
+            created_at=now,
+            extra_data={"facePhotoURL": face_photo_url},
+        )
+    db.add(registered_user)
+    db.add(
+        OtpCode(
+            id=user_uid,
+            user_id=user_uid,
+            phone_number=full_phone,
+            otp_code=otp_code,
+            created_at=now,
+            expires_at=expires_at,
+        )
+    )
+    try:
+        db.commit()
+    except SQLAlchemyError as error:
+        db.rollback()
+        delete_file(face_file_id)
+        try:
+            firebase_auth.delete_user(user_uid)
+        except Exception:
+            logger.exception(
+                "Could not roll back Firebase Auth account after PostgreSQL registration failed."
+            )
+        logger.exception("Could not save registration records to PostgreSQL.")
+        raise HTTPException(
+            status_code=503,
+            detail="Data registrasi belum dapat disimpan. Silakan coba kembali.",
+        ) from error
 
     # 7. Kirim Pesan OTP via WhatsApp Fonnte Gateway
     wa_response = send_whatsapp_message(full_phone, otp_code)
@@ -193,41 +209,77 @@ def request_registration(req: RegistrationRequest):
 
 
 @router.post("/register-self-master")
-def register_self_master_face(req: RegisterFaceRequest):
+def register_self_master_face(
+    req: RegisterFaceRequest,
+    uid: str = Depends(get_current_uid),
+    db: Session = Depends(get_db),
+):
     """
     Endpoint tambahan untuk update ulang/pendaftaran ulang wajah pengguna yang sudah ada
     """
     clean_email = req.email.lower().strip()
-    db = get_db()
-
     pil_image = convert_and_resize_base64(req.photoBase64)
     encoding_list, error_msg = detect_and_encode_face(pil_image)
 
     if error_msg:
         raise HTTPException(status_code=400, detail=error_msg)
 
-    user_ref = db.collection("users").document(req.uid) if req.uid else None
-    if user_ref:
-        user_doc = user_ref.get()
-        if not user_doc.exists:
-            raise HTTPException(status_code=404, detail="Data akun pengguna belum tersedia.")
+    user_query = db.query(User)
+    if req.uid:
+        user_query = user_query.filter((User.id == req.uid) | (User.uid == req.uid))
     else:
-        user_docs = (
-            db.collection("users")
-            .where(filter=FieldFilter("email", "==", clean_email))
-            .limit(1)
-            .get()
-        )
-        if not user_docs:
-            raise HTTPException(status_code=404, detail="Email pengguna belum terdaftar di database.")
-        user_ref = user_docs[0].reference
+        user_query = user_query.filter(User.email == clean_email)
+    user = user_query.first()
+    if user is None:
+        raise HTTPException(status_code=404, detail="Data akun pengguna belum tersedia.")
+    actor = db.query(User).filter((User.id == uid) | (User.uid == uid)).first()
+    actor_role = str(actor.role if actor else "").strip().lower().replace("_", "-")
+    if user.id != uid and user.uid != uid and actor_role not in {"admin", "hr"}:
+        raise HTTPException(status_code=403, detail="Anda tidak memiliki akses untuk memperbarui foto wajah ini.")
 
-    user_ref.update({
-        "face_encoding": encoding_list,
-        "face_registered": True
-    })
+    face_file_id = uuid.uuid4().hex
+    face_photo_url = f"/api/face/photos/{user.uid or user.id}/{face_file_id}"
+    write_file(face_file_id, encode_jpeg(pil_image))
+    extra_data = dict(user.extra_data or {})
+    old_photo_url = extra_data.get("facePhotoURL")
+    user.extra_data = {**extra_data, "facePhotoURL": face_photo_url}
+    user.face_encoding = encoding_list
+    user.face_registered = True
+    try:
+        db.commit()
+    except SQLAlchemyError as error:
+        db.rollback()
+        delete_file(face_file_id)
+        logger.exception("Could not save face registration in PostgreSQL.")
+        raise HTTPException(
+            status_code=503,
+            detail="Data biometrik belum dapat disimpan.",
+        ) from error
+    if isinstance(old_photo_url, str):
+        old_match = re.fullmatch(r"/api/face/photos/[^/]+/([A-Za-z0-9_-]+)", old_photo_url)
+        if old_match and old_match.group(1) != face_file_id:
+            delete_file(old_match.group(1))
 
     return {
         "status": "success",
         "message": "Pembaruan biometrik wajah berhasil!"
     }
+
+
+@router.get("/photos/{user_id}/{file_id}")
+def get_registered_face_photo(
+    user_id: str,
+    file_id: str,
+    uid: str = Depends(get_current_uid),
+    db: Session = Depends(get_db),
+):
+    user = db.query(User).filter((User.id == user_id) | (User.uid == user_id)).first()
+    if user is None or (user.extra_data or {}).get("facePhotoURL") != f"/api/face/photos/{user_id}/{file_id}":
+        raise HTTPException(status_code=404, detail="Foto registrasi wajah tidak ditemukan.")
+    actor = db.query(User).filter((User.id == uid) | (User.uid == uid)).first()
+    actor_role = str(actor.role if actor else "").strip().lower().replace("_", "-")
+    if user.id != uid and user.uid != uid and actor_role not in {"admin", "hr"}:
+        raise HTTPException(status_code=403, detail="Anda tidak memiliki akses ke foto registrasi wajah ini.")
+    if not file_path(file_id).is_file():
+        raise HTTPException(status_code=404, detail="File foto registrasi tidak ditemukan pada penyimpanan.")
+    return FileResponse(file_path(file_id), media_type="image/jpeg", filename="face-registration.jpg")

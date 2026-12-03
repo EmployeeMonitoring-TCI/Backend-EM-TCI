@@ -1,10 +1,15 @@
 import logging
+import asyncio
 from typing import Optional, List, Union
-from fastapi import APIRouter, BackgroundTasks, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel, EmailStr
-import firebase_admin
-from firebase_admin import firestore
-from google.cloud.firestore_v1.base_query import FieldFilter
+from firebase_admin import auth
+from sqlalchemy import or_
+from sqlalchemy.orm import Session
+
+from database import get_db
+from models import Task, User
+from services import in_app_notifications
 from services.mailer import (
     send_task_assignment_email,
     send_daily_task_email,
@@ -22,9 +27,46 @@ logger = logging.getLogger("notifications_route")
 router = APIRouter(prefix="/api/notifications", tags=["Notification Email Service"])
 
 
-def get_db():
-    app = firebase_admin.get_app()
-    return firestore.client(app=app)
+async def persist_in_app_notifications(
+    recipient_emails: List[str],
+    title: str,
+    body: str,
+    category: str,
+    data: Optional[dict] = None,
+) -> None:
+    for recipient_email in dict.fromkeys(
+        email.strip().lower()
+        for email in recipient_emails
+        if email and "@" in email
+    ):
+        try:
+            recipient = await asyncio.to_thread(
+                auth.get_user_by_email,
+                recipient_email,
+            )
+            notification = await asyncio.to_thread(
+                in_app_notifications.create_notification,
+                recipient.uid,
+                recipient_email,
+                title,
+                body,
+                category,
+                data or {},
+            )
+            await in_app_notifications.publish(
+                recipient.uid,
+                {"type": "notification", "data": notification},
+            )
+        except auth.UserNotFoundError:
+            logger.warning(
+                "Not storing inbox notification: recipient account not found (%s).",
+                recipient_email,
+            )
+        except Exception:
+            logger.exception(
+                "Failed to persist inbox notification for %s.",
+                recipient_email,
+            )
 
 
 # ==============================================================================
@@ -165,42 +207,45 @@ class TestEmailRequest(BaseModel):
 # HELPER: LOOKUP LEADER EMAILS FROM FIRESTORE
 # ==============================================================================
 
-def find_leader_emails_for_task(task_id: str, root_task_id: Optional[str] = None) -> List[str]:
+def find_leader_emails_for_task(
+    task_id: str,
+    root_task_id: Optional[str],
+    db: Session,
+) -> List[str]:
     """
-    Mencari email Leader / Lead Department penanggung jawab task dari Firestore:
+    Mencari email Leader / Lead Department penanggung jawab task dari PostgreSQL:
     1. Dari dokumen task / root task itu sendiri (createdByEmail, assignedByEmail, sourceLeaderEmail).
     2. Fallback: semua user dengan role 'leader'.
     """
     emails: List[str] = []
-    db = get_db()
-
     target_ids = [tid for tid in [root_task_id, task_id] if tid]
-    for tid in target_ids:
-        try:
-            doc = db.collection("tasks").document(tid).get()
-            if doc.exists:
-                data = doc.to_dict() or {}
-                for key in ["sourceLeaderEmail", "createdByEmail", "assignedByEmail", "leaderEmail"]:
-                    val = data.get(key)
-                    if val and isinstance(val, str) and "@" in val:
-                        clean = val.strip().lower()
-                        if clean not in emails:
-                            emails.append(clean)
-        except Exception as e:
-            logger.warning(f"Gagal mengambil task {tid} untuk pencarian leader email: {e}")
+    task_filter = []
+    if target_ids:
+        task_filter.extend([Task.id.in_(target_ids), Task.root_task_id.in_(target_ids)])
+    if task_id:
+        task_filter.append(Task.parent_task_id == task_id)
+    tasks = db.query(Task).filter(or_(*task_filter)).all() if task_filter else []
+    for task in tasks:
+        extra_data = task.extra_data or {}
+        values = (
+            task.source_leader_email,
+            task.created_by_email,
+            task.assigned_by_email,
+            extra_data.get("leaderEmail"),
+        )
+        for value in values:
+            if value and "@" in value:
+                clean = value.strip().lower()
+                if clean not in emails:
+                    emails.append(clean)
 
     # Jika masih tidak ada email leader, fallback cari semua user yang memiliki role 'leader'
     if not emails:
-        try:
-            users_ref = db.collection("users")
-            leaders = users_ref.where(filter=FieldFilter("role", "==", "leader")).stream()
-            for l_doc in leaders:
-                l_data = l_doc.to_dict() or {}
-                email = l_data.get("email")
-                if email and "@" in email and email.lower().strip() not in emails:
-                    emails.append(email.lower().strip())
-        except Exception as e:
-            logger.warning(f"Gagal mencari fallback leader users: {e}")
+        leaders = db.query(User).filter(User.role == "leader").all()
+        for leader in leaders:
+            email = (leader.email or "").strip().lower()
+            if email and "@" in email and email not in emails:
+                emails.append(email)
 
     return emails
 
@@ -211,26 +256,17 @@ DEFAULT_HR_EMAILS = [
 ]
 
 
-def find_admin_emails() -> List[str]:
+def find_admin_emails(db: Session) -> List[str]:
     """
-    Mencari semua email HR/Admin di database Firestore untuk dikirimi notifikasi persetujuan.
+    Mencari semua email HR/Admin di PostgreSQL untuk dikirimi notifikasi persetujuan.
     Selalu mengikutsertakan DEFAULT_HR_EMAILS (fiismatunnissa@gmail.com, andhini.dini91@gmail.com).
     """
     emails: List[str] = list(DEFAULT_HR_EMAILS)
-    db = get_db()
-    try:
-        users_ref = db.collection("users")
-        for role_val in ["hr", "admin"]:
-            docs = users_ref.where(filter=FieldFilter("role", "==", role_val)).stream()
-            for doc in docs:
-                data = doc.to_dict() or {}
-                email = data.get("email")
-                if email and "@" in email:
-                    clean = email.lower().strip()
-                    if clean not in emails:
-                        emails.append(clean)
-    except Exception as e:
-        logger.warning(f"Gagal mengambil admin emails dari Firestore: {e}")
+    admin_users = db.query(User).filter(User.role.in_(["hr", "admin"])).all()
+    for user in admin_users:
+        email = (user.email or "").strip().lower()
+        if email and "@" in email and email not in emails:
+            emails.append(email)
 
     # Fallback jika belum ada user HR di database
     from services.mailer import SENDER_EMAIL
@@ -242,68 +278,42 @@ def find_admin_emails() -> List[str]:
     return emails
 
 
-def find_task_participant_emails(task_id: str, root_task_id: Optional[str] = None, exclude_email: Optional[str] = None) -> List[str]:
+def find_task_participant_emails(
+    task_id: str,
+    root_task_id: Optional[str],
+    exclude_email: Optional[str],
+    db: Session,
+) -> List[str]:
     """
     Mengambil semua email pengguna yang terlibat dalam task (penerima tugas, pembuat tugas, leader, rekan tim).
     Mengecualikan email pengirim pesan (exclude_email) agar tidak menerima email pesannya sendiri.
     """
     emails: List[str] = []
     clean_exclude = (exclude_email or "").strip().lower()
-    db = get_db()
-
     target_ids = [tid for tid in [task_id, root_task_id] if tid]
-    for tid in target_ids:
-        try:
-            doc = db.collection("tasks").document(tid).get()
-            if doc.exists:
-                data = doc.to_dict() or {}
-                for key in [
-                    "assignedToEmail",
-                    "userEmail",
-                    "createdByEmail",
-                    "assignedByEmail",
-                    "sourceLeaderEmail",
-                    "leaderEmail",
-                    "departmentLeadEmail",
-                ]:
-                    val = data.get(key)
-                    if val and isinstance(val, str) and "@" in val:
-                        clean = val.strip().lower()
-                        if clean != clean_exclude and clean not in emails:
-                            emails.append(clean)
-        except Exception as e:
-            logger.warning(f"Gagal mengambil participant task {tid}: {e}")
-
-    # Ambil juga email dari sub-task turunan jika root_task_id ada
     effective_root = root_task_id or task_id
+    task_filters = []
+    if target_ids:
+        task_filters.append(Task.id.in_(target_ids))
     if effective_root:
-        seen_subtask_ids: set[str] = set()
-        for field in ("rootTaskId", "parentTaskId"):
-            try:
-                subtasks = db.collection("tasks").where(
-                    filter=FieldFilter(field, "==", effective_root)
-                ).stream()
-                for s_doc in subtasks:
-                    if s_doc.id in seen_subtask_ids:
-                        continue
-                    seen_subtask_ids.add(s_doc.id)
-                    s_data = s_doc.to_dict() or {}
-                    for key in [
-                        "assignedToEmail",
-                        "userEmail",
-                        "createdByEmail",
-                        "assignedByEmail",
-                        "departmentLeadEmail",
-                    ]:
-                        val = s_data.get(key)
-                        if val and isinstance(val, str) and "@" in val:
-                            clean = val.strip().lower()
-                            if clean != clean_exclude and clean not in emails:
-                                emails.append(clean)
-            except Exception as e:
-                logger.warning(
-                    f"Gagal mengambil subtask participants {effective_root} via {field}: {e}"
-                )
+        task_filters.extend(
+            [Task.root_task_id == effective_root, Task.parent_task_id == effective_root]
+        )
+    tasks = db.query(Task).filter(or_(*task_filters)).all() if task_filters else []
+    for task in tasks:
+        for value in (
+            task.assigned_to_email,
+            task.user_email,
+            task.created_by_email,
+            task.assigned_by_email,
+            task.source_leader_email,
+            (task.extra_data or {}).get("leaderEmail"),
+            (task.extra_data or {}).get("departmentLeadEmail"),
+        ):
+            if value and "@" in value:
+                clean = value.strip().lower()
+                if clean != clean_exclude and clean not in emails:
+                    emails.append(clean)
 
     return emails
 
@@ -345,6 +355,15 @@ def notify_task_assigned(req: TaskAssignedNotificationRequest, background_tasks:
             logger.exception(f"Background task-assigned email failed: {err}")
 
     background_tasks.add_task(run_send)
+    background_tasks.add_task(
+        persist_in_app_notifications,
+        [clean_target],
+        f"Task baru: {req.taskTitle}",
+        f"{req.assignedByName or 'Leader'} menugaskan task kepada Anda."
+        + (f" Deadline: {req.deadline}." if req.deadline else ""),
+        "task-assigned",
+        {"taskId": req.taskId, "actionUrl": req.webUrl or ""},
+    )
 
     return {
         "status": "success",
@@ -355,7 +374,11 @@ def notify_task_assigned(req: TaskAssignedNotificationRequest, background_tasks:
 
 
 @router.post("/daily-report-submitted")
-def notify_daily_report_submitted(req: DailyReportNotificationRequest, background_tasks: BackgroundTasks):
+def notify_daily_report_submitted(
+    req: DailyReportNotificationRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
     """
     Kirim email notifikasi saat Karyawan submit daily task report ke Leader penanggung jawab.
     """
@@ -370,28 +393,26 @@ def notify_daily_report_submitted(req: DailyReportNotificationRequest, backgroun
                 if clean and "@" in clean and clean not in leader_recipients:
                     leader_recipients.append(clean)
 
-    # Jika leader email belum didapatkan, otomatis cari dari Firestore
+    # Jika leader email belum didapatkan, cari dari task terkait di PostgreSQL.
     if not leader_recipients:
-        leader_recipients = find_leader_emails_for_task(req.taskId, req.rootTaskId)
+        leader_recipients = find_leader_emails_for_task(
+            req.taskId,
+            req.rootTaskId,
+            db,
+        )
 
     if not leader_recipients:
-        logger.warning(f"Tidak ada email Leader yang ditemukan untuk task {req.taskId}. Menggunakan fallback admin.")
+        logger.warning("Tidak ada email Leader yang ditemukan untuk task %s.", req.taskId)
 
     def run_send():
         try:
-            if not leader_recipients:
-                # Coba cari sekali lagi jika di request belum ada
-                recipients = find_leader_emails_for_task(req.taskId, req.rootTaskId)
-            else:
-                recipients = leader_recipients
-
-            if recipients:
+            if leader_recipients:
                 send_daily_task_email(
                     task_id=req.taskId,
                     task_title=req.taskTitle,
                     employee_name=req.employeeName,
                     employee_email=req.employeeEmail,
-                    leader_email=recipients,
+                    leader_email=leader_recipients,
                     report_description=req.reportDescription,
                     project_name=req.projectName or "",
                     work_date=req.workDate or "",
@@ -405,6 +426,20 @@ def notify_daily_report_submitted(req: DailyReportNotificationRequest, backgroun
             logger.exception(f"Background daily-report email failed: {err}")
 
     background_tasks.add_task(run_send)
+    background_tasks.add_task(
+        persist_in_app_notifications,
+        leader_recipients,
+        f"Daily task dikirim: {req.taskTitle}",
+        f"{req.employeeName} telah mengirim daily task.",
+        "daily-report",
+        {
+            "taskId": req.taskId,
+            "rootTaskId": req.rootTaskId or req.taskId,
+            "employeeName": req.employeeName,
+            "workDate": req.workDate or "",
+            "actionUrl": req.webUrl or "",
+        },
+    )
 
     return {
         "status": "success",
@@ -415,7 +450,11 @@ def notify_daily_report_submitted(req: DailyReportNotificationRequest, backgroun
 
 
 @router.post("/backlog-message")
-def notify_backlog_message(req: BacklogNotificationRequest, background_tasks: BackgroundTasks):
+def notify_backlog_message(
+    req: BacklogNotificationRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
     """
     Kirim email notifikasi jika ada pesan diskusi / backlog baru pada task.
     """
@@ -425,8 +464,13 @@ def notify_backlog_message(req: BacklogNotificationRequest, background_tasks: Ba
     # Jangan kirim ke si pengirim itu sendiri
     sender_clean = (req.senderEmail or "").strip().lower()
 
-    # Otomatis lengkapi dengan anggota task lain dari Firestore database
-    db_recipients = find_task_participant_emails(req.taskId, req.rootTaskId, sender_clean)
+    # Lengkapi penerima dengan anggota task dari PostgreSQL.
+    db_recipients = find_task_participant_emails(
+        req.taskId,
+        req.rootTaskId,
+        sender_clean,
+        db,
+    )
     for email in db_recipients:
         if email not in clean_recipients and email != sender_clean:
             clean_recipients.append(email)
@@ -453,6 +497,19 @@ def notify_backlog_message(req: BacklogNotificationRequest, background_tasks: Ba
             logger.exception(f"Background backlog email failed: {err}")
 
     background_tasks.add_task(run_send)
+    background_tasks.add_task(
+        persist_in_app_notifications,
+        clean_recipients,
+        f"Pesan task: {req.taskTitle}",
+        f"{req.senderName}: {req.message}",
+        "task-backlog",
+        {
+            "taskId": req.taskId,
+            "rootTaskId": req.rootTaskId or req.taskId,
+            "senderName": req.senderName,
+            "actionUrl": req.webUrl or "",
+        },
+    )
 
     return {
         "status": "success",
@@ -480,6 +537,22 @@ def notify_general(req: GeneralNotificationRequest, background_tasks: Background
             logger.exception(f"Background general email failed: {err}")
 
     background_tasks.add_task(run_send)
+    recipients = (
+        [req.recipientEmail]
+        if isinstance(req.recipientEmail, str)
+        else req.recipientEmail
+    )
+    background_tasks.add_task(
+        persist_in_app_notifications,
+        recipients,
+        req.title,
+        req.message,
+        req.category or "Informasi",
+        {
+            "actionUrl": req.actionUrl or "",
+            "actionLabel": req.actionLabel or "Lihat Detail",
+        },
+    )
 
     return {"status": "success", "message": "Email notifikasi umum sedang dikirim."}
 
@@ -489,7 +562,11 @@ def notify_general(req: GeneralNotificationRequest, background_tasks: Background
 # ------------------------------------------------------------------------------
 
 @router.post("/leave-request-submitted")
-def notify_leave_request_submitted(req: LeaveRequestSubmittedRequest, background_tasks: BackgroundTasks):
+def notify_leave_request_submitted(
+    req: LeaveRequestSubmittedRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
     """
     Karyawan -> Admin: Notifikasi pengajuan cuti/izin/WFH baru.
     """
@@ -504,7 +581,7 @@ def notify_leave_request_submitted(req: LeaveRequestSubmittedRequest, background
                     admin_targets.append(clean)
 
     if not admin_targets:
-        admin_targets = find_admin_emails()
+        admin_targets = find_admin_emails(db)
 
     def run_send():
         try:
@@ -523,6 +600,15 @@ def notify_leave_request_submitted(req: LeaveRequestSubmittedRequest, background
             logger.exception(f"Background leave-request-submitted email failed: {err}")
 
     background_tasks.add_task(run_send)
+    background_tasks.add_task(
+        persist_in_app_notifications,
+        admin_targets,
+        f"Pengajuan {req.leaveType} baru",
+        f"{req.employeeName} mengajukan {req.leaveType} untuk {req.startDate}."
+        + (f" Alasan: {req.reason}" if req.reason else ""),
+        "leave-request",
+        {"requestId": req.requestId or "", "employeeEmail": req.employeeEmail},
+    )
 
     return {
         "status": "success",
@@ -556,6 +642,15 @@ def notify_leave_request_status(req: LeaveRequestStatusRequest, background_tasks
             logger.exception(f"Background leave-request-status email failed: {err}")
 
     background_tasks.add_task(run_send)
+    background_tasks.add_task(
+        persist_in_app_notifications,
+        [clean_target],
+        f"Status {req.leaveType}: {req.status}",
+        f"Pengajuan Anda untuk {req.startDate} telah {req.status.lower()}."
+        + (f" Catatan: {req.approverNotes}" if req.approverNotes else ""),
+        "leave-status",
+        {"requestId": req.requestId or "", "status": req.status},
+    )
 
     return {
         "status": "success",
@@ -569,7 +664,11 @@ def notify_leave_request_status(req: LeaveRequestStatusRequest, background_tasks
 # ------------------------------------------------------------------------------
 
 @router.post("/expand-claim-submitted")
-def notify_expand_claim_submitted(req: ExpandClaimSubmittedRequest, background_tasks: BackgroundTasks):
+def notify_expand_claim_submitted(
+    req: ExpandClaimSubmittedRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
     """
     Karyawan -> Admin: Notifikasi pengajuan klaim biaya expand / perjalanan dinas baru.
     """
@@ -584,7 +683,7 @@ def notify_expand_claim_submitted(req: ExpandClaimSubmittedRequest, background_t
                     admin_targets.append(clean)
 
     if not admin_targets:
-        admin_targets = find_admin_emails()
+        admin_targets = find_admin_emails(db)
 
     def run_send():
         try:
@@ -607,6 +706,14 @@ def notify_expand_claim_submitted(req: ExpandClaimSubmittedRequest, background_t
             logger.exception(f"Background expand-claim-submitted email failed: {err}")
 
     background_tasks.add_task(run_send)
+    background_tasks.add_task(
+        persist_in_app_notifications,
+        admin_targets,
+        f"Pengajuan klaim baru dari {req.employeeName}",
+        f"{req.claimType}: {req.purpose} (Rp{req.amount:,.0f}).",
+        "claim-request",
+        {"claimId": req.claimId or "", "employeeEmail": req.employeeEmail},
+    )
 
     return {
         "status": "success",
@@ -641,6 +748,15 @@ def notify_expand_claim_status(req: ExpandClaimStatusRequest, background_tasks: 
             logger.exception(f"Background expand-claim-status email failed: {err}")
 
     background_tasks.add_task(run_send)
+    background_tasks.add_task(
+        persist_in_app_notifications,
+        [clean_target],
+        f"Status klaim: {req.status}",
+        f"Pengajuan klaim Anda ({req.claimType}) telah {req.status.lower()}."
+        + (f" Catatan: {req.approverNotes}" if req.approverNotes else ""),
+        "claim-status",
+        {"claimId": req.claimId or "", "status": req.status},
+    )
 
     return {
         "status": "success",
@@ -654,7 +770,11 @@ def notify_expand_claim_status(req: ExpandClaimStatusRequest, background_tasks: 
 # ------------------------------------------------------------------------------
 
 @router.post("/account-registration-submitted")
-def notify_account_registration_submitted(req: AccountRegistrationSubmittedRequest, background_tasks: BackgroundTasks):
+def notify_account_registration_submitted(
+    req: AccountRegistrationSubmittedRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
     """
     Karyawan -> Admin: Notifikasi pendaftaran akun baru yang telah lolos verifikasi OTP dan menunggu persetujuan HRD.
     """
@@ -669,7 +789,7 @@ def notify_account_registration_submitted(req: AccountRegistrationSubmittedReque
                     admin_targets.append(clean)
 
     if not admin_targets:
-        admin_targets = find_admin_emails()
+        admin_targets = find_admin_emails(db)
 
     def run_send():
         try:
@@ -686,6 +806,14 @@ def notify_account_registration_submitted(req: AccountRegistrationSubmittedReque
             logger.exception(f"Background account-registration-submitted email failed: {err}")
 
     background_tasks.add_task(run_send)
+    background_tasks.add_task(
+        persist_in_app_notifications,
+        admin_targets,
+        f"Pendaftaran akun: {req.employeeName}",
+        f"Pendaftaran akun {req.employeeName} menunggu persetujuan.",
+        "account-registration",
+        {"employeeEmail": req.employeeEmail},
+    )
 
     return {
         "status": "success",
@@ -715,6 +843,14 @@ def notify_account_approval_decision(req: AccountApprovalDecisionRequest, backgr
             logger.exception(f"Background account-approval-decision email failed: {err}")
 
     background_tasks.add_task(run_send)
+    background_tasks.add_task(
+        persist_in_app_notifications,
+        [clean_target],
+        f"Status pendaftaran akun: {req.status}",
+        f"Pendaftaran akun Anda telah {req.status.lower()}.",
+        "account-approval",
+        {"status": req.status},
+    )
 
     return {
         "status": "success",

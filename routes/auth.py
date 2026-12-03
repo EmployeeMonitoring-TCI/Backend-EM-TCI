@@ -1,32 +1,29 @@
 import datetime
 from email.mime.text import MIMEText
+import logging
 import os
-import random
+import secrets
 import smtplib
-from fastapi import APIRouter, HTTPException
-import firebase_admin
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, EmailStr
-from firebase_admin import auth, firestore
+from firebase_admin import auth
 from typing import Optional
 import requests
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
 from dotenv import load_dotenv
 
+from database import get_db
+from models import OtpCode
 from services.whatsapp import send_whatsapp_message
 load_dotenv()
 
+logger = logging.getLogger(__name__)
 SENDER_EMAIL = os.getenv("SMTP_SENDER_EMAIL", "")
 GMAIL_APP_PASSWORD = os.getenv("GMAIL_APP_PASSWORD", "")
 
 router = APIRouter(prefix="/api/auth", tags=["Authentication"])
-
-def get_db():
-    try:
-        app = firebase_admin.get_app()
-    except ValueError:
-        cred = firebase_admin.credentials.Certificate("serviceAccountKey.json")
-        app = firebase_admin.initialize_app(cred)
-    return firestore.client(app=app)
 
 # ==========================================
 # MODEL SCHEMAS
@@ -131,44 +128,44 @@ def send_email_otp(to_email: str, otp_code: str):
 # 1. ENDPOINT SEND OTP (WHATSAPP & EMAIL)
 # ==========================================
 @router.post("/send-otp")
-def send_otp(req: SendOTPRequest):
+def send_otp(req: SendOTPRequest, db: Session = Depends(get_db)):
     raw_identifier = req.identifier or req.email or ""
     clean_identifier = raw_identifier.strip().lower().replace(" ", "").replace("-", "")
     if not clean_identifier:
         raise HTTPException(status_code=400, detail="Identifier (Email / No HP) tidak boleh kosong.")
 
     is_email = "@" in clean_identifier
-    otp_code = str(random.randint(100000, 999999))
+    otp_code = str(secrets.randbelow(900000) + 100000)
     
     now = datetime.datetime.now(datetime.timezone.utc)
     expires_at = now + datetime.timedelta(minutes=5)
 
+    otp = db.query(OtpCode).filter(OtpCode.id == clean_identifier).one_or_none()
+    if otp is None:
+        otp = OtpCode(id=clean_identifier)
+        db.add(otp)
+    otp.user_id = clean_identifier
+    otp.phone_number = None if is_email else clean_identifier
+    otp.otp_code = otp_code
+    otp.created_at = now
+    otp.expires_at = expires_at
+    otp.extra_data = {"identifier": clean_identifier}
     try:
-        db = get_db()
-        otp_ref = db.collection("otp_codes").document(clean_identifier)
-        otp_payload = {
-            "identifier": clean_identifier,
-            "otp": otp_code,
-            "expiresAt": expires_at.isoformat(),
-            "createdAt": now.isoformat()
-        }
-        
-        otp_ref.set(otp_payload)
-        print(f"✅ OTP Disimpan di Firestore untuk: {clean_identifier}")
-
-    except Exception as db_err:
-        print(f"❌ Error Firestore DB: {str(db_err)}")
+        db.commit()
+    except SQLAlchemyError as db_error:
+        db.rollback()
+        logger.exception("Could not save OTP in PostgreSQL.")
         raise HTTPException(
-            status_code=500, 
-            detail=f"Gagal menyimpan data OTP ke Firestore: {str(db_err)}"
-        )
+            status_code=503,
+            detail="Layanan verifikasi OTP sementara tidak tersedia.",
+        ) from db_error
 
     # Dispatch pengiriman berdasarkan jenis identifier (Email atau WhatsApp)
     gateway_response = None
     if is_email:
         email_sent = send_email_otp(clean_identifier, otp_code)
         if not email_sent:
-            print(f"⚠️ Verifikasi Email gagal dikirim secara SMTP, namun tersimpan di Firestore: {otp_code}")
+            logger.warning("OTP email delivery failed for %s.", clean_identifier)
     else:
         gateway_response = send_whatsapp_message(clean_identifier, otp_code)
 
@@ -183,27 +180,25 @@ def send_otp(req: SendOTPRequest):
 # 2. ENDPOINT VERIFY OTP
 # ==========================================
 @router.post("/verify-otp")
-def verify_otp(req: VerifyOTPRequest):
+def verify_otp(req: VerifyOTPRequest, db: Session = Depends(get_db)):
     clean_identifier = req.identifier.strip().lower().replace(" ", "").replace("-", "")
     
-    db = get_db()
-    otp_ref = db.collection("otp_codes").document(clean_identifier)
-    otp_doc = otp_ref.get()
+    otp = db.query(OtpCode).filter(OtpCode.id == clean_identifier).one_or_none()
 
-    if not otp_doc.exists:
+    if otp is None or not otp.otp_code or not otp.expires_at:
         raise HTTPException(status_code=400, detail="Kode Verifikasi tidak ditemukan atau belum diminta.")
 
-    otp_data = otp_doc.to_dict()
-
     # Perbaikan pengecekan waktu kadaluarsa (Handling Timezone UTC offset-aware)
-    expires_at = datetime.datetime.fromisoformat(otp_data["expiresAt"]) # type: ignore
+    expires_at = otp.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=datetime.timezone.utc)
     now_utc = datetime.datetime.now(datetime.timezone.utc)
     
     if now_utc > expires_at:
         raise HTTPException(status_code=400, detail="Kode Verifikasi sudah kadaluarsa. Silakan minta ulang.")
 
     # Cek Kesesuaian Kode Verifikasi
-    if otp_data["otp"] != req.otp.strip(): # type: ignore
+    if otp.otp_code != req.otp.strip():
         raise HTTPException(status_code=400, detail="Kode Verifikasi yang Anda masukkan salah.")
 
     return {
@@ -217,27 +212,30 @@ def verify_otp(req: VerifyOTPRequest):
 # 3. ENDPOINT RESET PASSWORD VIA OTP
 # ==========================================
 @router.post("/reset-password-otp")
-def reset_password(req: ResetPasswordRequest):
+def reset_password(req: ResetPasswordRequest, db: Session = Depends(get_db)):
     clean_email = req.email.lower().strip()
 
-    db = get_db()
-    otp_ref = db.collection("otp_codes").document(clean_email)
-    otp_doc = otp_ref.get()
+    otp = db.query(OtpCode).filter(OtpCode.id == clean_email).one_or_none()
 
-    if not otp_doc.exists:
+    if otp is None or not otp.otp_code or not otp.expires_at:
         raise HTTPException(status_code=400, detail="Sesi verifikasi Verifikasi tidak ditemukan atau expired.")
 
-    otp_data = otp_doc.to_dict()
-    if otp_data["otp"] != req.otp.strip(): # type: ignore
+    if otp.otp_code != req.otp.strip():
         raise HTTPException(status_code=400, detail="Kode Verifikasi salah.")
+    expires_at = otp.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=datetime.timezone.utc)
+    if datetime.datetime.now(datetime.timezone.utc) > expires_at:
+        raise HTTPException(status_code=400, detail="Kode Verifikasi sudah kadaluarsa. Silakan minta ulang.")
 
     try:
         user = auth.get_user_by_email(clean_email)
         auth.update_user(user.uid, password=req.newPassword)
         
-        # Hapus OTP setelah password berhasil direset
-        otp_ref.delete()
+        db.delete(otp)
+        db.commit()
         
         return {"status": "success", "message": "Kata sandi berhasil diperbarui."}
     except Exception as e:
+        db.rollback()
         raise HTTPException(status_code=500, detail=str(e))

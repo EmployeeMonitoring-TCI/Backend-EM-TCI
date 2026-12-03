@@ -2,12 +2,19 @@ from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 from typing import Optional, List, Dict, Any
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
-import firebase_admin
-from firebase_admin import auth, firestore
-from google.cloud import firestore as google_firestore
-from google.cloud.firestore_v1.base_query import FieldFilter
+from uuid import uuid4
+import logging
+from firebase_admin import auth
+from sqlalchemy import or_
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from database import get_db
+from models import BusinessTrip, BusinessTripAttachment, User
+from routes.profile import get_current_uid
+from services.file_storage import decode_base64_payload, delete_file, write_file
 from services.mailer import (
     send_expand_claim_submitted_email,
     send_expand_claim_status_email,
@@ -17,10 +24,7 @@ from services.mailer import (
 router = APIRouter(prefix="/api/business-trip", tags=["Business Trip Claims"])
 bearer_scheme = HTTPBearer(auto_error=False)
 JAKARTA_TZ = ZoneInfo("Asia/Jakarta")
-
-def get_db():
-    app = firebase_admin.get_app()
-    return firestore.client(app=app)
+logger = logging.getLogger(__name__)
 
 class CreateTripClaimRequest(BaseModel):
     userId: str
@@ -64,6 +68,7 @@ class AdminTeamTripRequest(BaseModel):
 def create_admin_team_trip(
     req: AdminTeamTripRequest,
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
 ):
     if not credentials:
         raise HTTPException(status_code=401, detail="Token autentikasi wajib disertakan.")
@@ -73,25 +78,26 @@ def create_admin_team_trip(
     except Exception as error:
         raise HTTPException(status_code=401, detail="Token autentikasi tidak valid atau sudah kedaluwarsa.") from error
 
-    db = get_db()
-    admin_doc = db.collection("users").document(decoded_token["uid"]).get()
-    admin_data = admin_doc.to_dict() or {}
-    admin_role = str(admin_data.get("role", "")).strip().lower().replace("_", "-")
-    if not admin_doc.exists or admin_role not in {"admin", "hr"}:
+    admin = db.query(User).filter(
+        or_(User.id == decoded_token["uid"], User.uid == decoded_token["uid"])
+    ).first()
+    admin_role = str(admin.role if admin else "").strip().lower().replace("_", "-")
+    if admin is None or admin_role not in {"admin", "hr"}:
         raise HTTPException(status_code=403, detail="Hanya HR/Admin yang dapat mencatat perjalanan bisnis tim.")
 
-    leader_doc = db.collection("users").document(req.leaderId.strip()).get()
-    if not leader_doc.exists:
+    leader = db.query(User).filter(
+        or_(User.id == req.leaderId.strip(), User.uid == req.leaderId.strip())
+    ).first()
+    if leader is None:
         raise HTTPException(status_code=404, detail="Data leader tidak ditemukan.")
 
-    leader = leader_doc.to_dict() or {}
-    leader_role = str(leader.get("role", "")).strip().lower().replace("_", "-")
+    leader_role = str(leader.role or "").strip().lower().replace("_", "-")
     if leader_role not in {"leader", "lead", "lead-department"}:
         raise HTTPException(status_code=400, detail="Akun yang dipilih bukan leader atau lead department.")
-    if str(leader.get("status", "")).strip().lower() not in {"approved", "active"}:
+    if str(leader.status or "").strip().lower() not in {"approved", "active"}:
         raise HTTPException(status_code=400, detail="Akun leader belum aktif.")
 
-    department_id = str(leader.get("departmentId", "")).strip()
+    department_id = str(leader.department_id or "").strip()
     if not department_id:
         raise HTTPException(status_code=400, detail="Leader belum memiliki departemen.")
     destination = req.destination.strip()
@@ -128,69 +134,83 @@ def create_admin_team_trip(
             raise HTTPException(status_code=400, detail="Tanggal selesai tidak boleh sebelum tanggal mulai.")
         claim_date = trip_start_date
 
+    leader_id = leader.uid or leader.id
     participants = [{
-        "userId": leader_doc.id,
-        "fullName": str(leader.get("fullName") or leader.get("name") or leader.get("email") or "Leader"),
-        "email": str(leader.get("email", "")),
+        "userId": leader_id,
+        "fullName": str(leader.full_name or leader.email or "Leader"),
+        "email": str(leader.email or ""),
         "role": leader_role,
     }]
-    department_users = db.collection("users").where(
-        filter=FieldFilter("departmentId", "==", department_id)
-    ).stream()
-    for user_doc in department_users:
-        if user_doc.id == leader_doc.id:
+    department_users = db.query(User).filter(User.department_id == department_id).all()
+    for user in department_users:
+        if (user.uid or user.id) == leader_id:
             continue
-        user = user_doc.to_dict() or {}
-        role = str(user.get("role", "")).strip().lower().replace("_", "-")
-        status = str(user.get("status", "")).strip().lower()
+        role = str(user.role or "").strip().lower().replace("_", "-")
+        status = str(user.status or "").strip().lower()
         if role not in {"employee", "staff", "karyawan"} or status not in {"approved", "active"}:
             continue
         participants.append({
-            "userId": user_doc.id,
-            "fullName": str(user.get("fullName") or user.get("name") or user.get("email") or "Karyawan"),
-            "email": str(user.get("email", "")),
+            "userId": user.uid or user.id,
+            "fullName": str(user.full_name or user.email or "Karyawan"),
+            "email": str(user.email or ""),
             "role": role,
         })
 
-    leader_name = str(leader.get("fullName") or leader.get("name") or leader.get("email") or "Leader")
+    leader_name = str(leader.full_name or leader.email or "Leader")
     purpose = req.purpose.strip() or f"Perjalanan bisnis tim {leader_name}"
-    trip_ref = db.collection("business_trips").document()
-    trip_ref.set({
-        "userId": leader_doc.id,
-        "userName": leader_name,
-        "userEmail": str(leader.get("email", "")).lower().strip(),
-        "type": "TRANSPORT",
-        "transportType": transport_type,
-        "claimDate": claim_date.isoformat(),
-        "tripStartDate": trip_start_date.isoformat() if trip_start_date else None,
-        "tripEndDate": trip_end_date.isoformat() if trip_end_date else None,
-        "clientName": destination,
-        "destination": destination,
-        "purpose": purpose,
-        "amount": req.amount,
-        "approvedAmount": req.amount,
-        "netTransferred": req.amount,
-        "receipts": [],
-        "status": "APPROVED",
-        "recordSource": "ADMIN_TEAM_TRIP",
-        "teamLeaderId": leader_doc.id,
-        "teamLeaderName": leader_name,
-        "departmentId": department_id,
-        "participants": participants,
-        "createdBy": decoded_token["uid"],
-        "createdByName": str(admin_data.get("fullName") or admin_data.get("name") or ""),
-        "createdAt": google_firestore.SERVER_TIMESTAMP,
-    })
+    trip_id = uuid4().hex
+    db.add(
+        BusinessTrip(
+            id=trip_id,
+            user_id=leader_id,
+            user_name=leader_name,
+            user_email=str(leader.email or "").lower().strip(),
+            type="TRANSPORT",
+            transport_type=transport_type,
+            claim_date=claim_date,
+            client_name=destination,
+            destination=destination,
+            purpose=purpose,
+            amount=req.amount,
+            status="APPROVED",
+            receipts=[],
+            created_at=datetime.now(timezone.utc),
+            extra_data={
+                "tripStartDate": trip_start_date.isoformat() if trip_start_date else None,
+                "tripEndDate": trip_end_date.isoformat() if trip_end_date else None,
+                "approvedAmount": req.amount,
+                "netTransferred": req.amount,
+                "recordSource": "ADMIN_TEAM_TRIP",
+                "teamLeaderId": leader_id,
+                "teamLeaderName": leader_name,
+                "departmentId": department_id,
+                "participants": participants,
+                "createdBy": decoded_token["uid"],
+                "createdByName": str(admin.full_name or ""),
+            },
+        )
+    )
+    db.commit()
 
     return {
         "status": "success",
         "message": "Catatan perjalanan bisnis tim berhasil dibuat.",
-        "tripId": trip_ref.id,
+        "tripId": trip_id,
         "participantsCount": len(participants),
     }
 
 @router.post("/request")
-def request_trip_claim(req: CreateTripClaimRequest, background_tasks: BackgroundTasks):
+def request_trip_claim(
+    req: CreateTripClaimRequest,
+    background_tasks: BackgroundTasks,
+    uid: str = Depends(get_current_uid),
+    db: Session = Depends(get_db),
+):
+    user = db.query(User).filter(or_(User.id == uid, User.uid == uid)).first()
+    if user is None:
+        raise HTTPException(status_code=403, detail="Akun tidak memiliki profil pengguna.")
+    if req.userId not in {uid, user.id, user.uid}:
+        raise HTTPException(status_code=403, detail="Klaim hanya dapat dibuat untuk akun Anda.")
     claim_type = req.type.upper().strip()
     if claim_type not in ["TRANSPORT", "OVERTIME", "STANDBY", "ALLOWANCE"]:
         raise HTTPException(status_code=400, detail="Tipe klaim tidak valid.")
@@ -224,53 +244,134 @@ def request_trip_claim(req: CreateTripClaimRequest, background_tasks: Background
             detail="Wajib melampirkan minimal 1 dokumen/nota pendukung."
         )
 
-    db = get_db()
-    ref = db.collection("business_trips").document()
-    
-    ref.set({
-        "userId": req.userId,
-        "type": claim_type,
-        "transportType": transport_type if claim_type == "TRANSPORT" else "",
-        "claimDate": req.claimDate.strip(),
-        **(
-            {"tripStartDate": trip_start_date, "tripEndDate": trip_end_date}
-            if claim_type == "TRANSPORT" and transport_type == "SPD"
-            else {}
-        ),
-        "clientId": req.clientId.strip() if req.clientId else "",
-        "clientName": req.clientName.strip(),
-        "destination": req.destination.strip() if req.destination else "",
-        "purpose": req.purpose.strip(),
-        "amount": req.amount,
-        "receipts": req.receipts,
-        "userEmail": req.userEmail.lower().strip(),
-        "userName": req.userName,
-        "status": "PENDING_FINANCE",
-        "createdAt": google_firestore.SERVER_TIMESTAMP,
-        **({"startTime": req.startTime, "endTime": req.endTime, "otHours": req.otHours, "mealAllowance": req.mealAllowance} if claim_type == "OVERTIME" else {}),
-        **({"allowanceType": req.allowanceType} if claim_type == "ALLOWANCE" else {}),
-    })
+    try:
+        claim_date = date.fromisoformat(req.claimDate.strip())
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail="Tanggal kegiatan/transaksi tidak valid.") from error
 
-    if req.userEmail and "@" in req.userEmail:
+    admin_emails = []
+    employee_email = str(user.email or "").lower().strip()
+    employee_name = str(user.full_name or req.userName or "Karyawan").strip()
+    if employee_email and "@" in employee_email:
         from services.mailer import DEFAULT_HR_EMAILS
+
         admin_emails = list(DEFAULT_HR_EMAILS)
         if SENDER_EMAIL and SENDER_EMAIL.lower().strip() not in admin_emails:
             admin_emails.append(SENDER_EMAIL.lower().strip())
         try:
-            users_ref = db.collection("users")
-            for r in ["hr", "admin"]:
-                for u in users_ref.where(filter=FieldFilter("role", "==", r)).stream():
-                    em = (u.to_dict() or {}).get("email")
-                    if em and "@" in em and em.lower().strip() not in admin_emails:
-                        admin_emails.append(em.lower().strip())
-        except Exception:
-            pass
+            admin_users = db.query(User).filter(User.role.in_(["hr", "admin"])).all()
+        except SQLAlchemyError as error:
+            logger.exception("Could not load approval recipients from PostgreSQL.")
+            raise HTTPException(
+                status_code=503,
+                detail="Data penerima notifikasi sementara tidak tersedia.",
+            ) from error
+        for user in admin_users:
+            email = (user.email or "").strip().lower()
+            if email and "@" in email and email not in admin_emails:
+                admin_emails.append(email)
 
+    claim_id = uuid4().hex
+    stored_receipts = []
+    attachment_rows = []
+    created_file_ids = []
+    try:
+        for index, receipt in enumerate(req.receipts):
+            payload = receipt.get("dataUri") or receipt.get("base64")
+            if not isinstance(payload, str) or not payload.strip():
+                raise HTTPException(
+                    status_code=400,
+                    detail="Setiap lampiran harus dikirim sebagai file sebelum klaim disimpan.",
+                )
+            mime_type, content = decode_base64_payload(
+                payload,
+                str(receipt.get("mimeType") or "application/octet-stream"),
+            )
+            attachment_id = uuid4().hex
+            file_url = f"/api/business-trip/attachments/{attachment_id}"
+            name = str(receipt.get("name") or f"attachment-{index + 1}")
+            name = name.replace("\\", "/").rsplit("/", 1)[-1][:255]
+            write_file(attachment_id, content)
+            created_file_ids.append(attachment_id)
+            attachment_rows.append(
+                BusinessTripAttachment(
+                    id=attachment_id,
+                    claim_id=claim_id,
+                    user_id=uid,
+                    name=name,
+                    mime_type=mime_type,
+                    url=file_url,
+                    extra_data={"sizeBytes": len(content)},
+                )
+            )
+            stored_receipts.append(
+                {
+                    "attachmentId": attachment_id,
+                    "name": name,
+                    "mimeType": mime_type,
+                    "url": file_url,
+                }
+            )
+    except Exception:
+        for attachment_id in created_file_ids:
+            delete_file(attachment_id)
+        raise
+
+    try:
+        db.add(
+            BusinessTrip(
+                id=claim_id,
+                user_id=uid,
+                user_name=employee_name,
+                user_email=employee_email,
+                client_id=req.clientId.strip() if req.clientId else None,
+                client_name=req.clientName.strip(),
+                type=claim_type,
+                transport_type=transport_type if claim_type == "TRANSPORT" else "",
+                claim_date=claim_date,
+                destination=req.destination.strip() if req.destination else "",
+                purpose=req.purpose.strip(),
+                amount=req.amount,
+                receipts=stored_receipts,
+                status="PENDING_FINANCE",
+                created_at=datetime.now(timezone.utc),
+                extra_data={
+                    **(
+                        {"tripStartDate": trip_start_date, "tripEndDate": trip_end_date}
+                        if claim_type == "TRANSPORT" and transport_type == "SPD"
+                        else {}
+                    ),
+                    **(
+                        {
+                            "startTime": req.startTime,
+                            "endTime": req.endTime,
+                            "otHours": req.otHours,
+                            "mealAllowance": req.mealAllowance,
+                        }
+                        if claim_type == "OVERTIME"
+                        else {}
+                    ),
+                    **({"allowanceType": req.allowanceType} if claim_type == "ALLOWANCE" else {}),
+                },
+            )
+        )
+        db.add_all(attachment_rows)
+        db.commit()
+    except SQLAlchemyError as error:
+        db.rollback()
+        for attachment_id in created_file_ids:
+            delete_file(attachment_id)
+        raise HTTPException(
+            status_code=503,
+            detail="Pengajuan perjalanan bisnis belum dapat disimpan.",
+        ) from error
+
+    if admin_emails:
         background_tasks.add_task(
             send_expand_claim_submitted_email,
             admin_emails=admin_emails,
-            employee_name=req.userName or "Karyawan",
-            employee_email=req.userEmail.lower().strip(),
+            employee_name=employee_name,
+            employee_email=employee_email,
             claim_type=claim_type,
             amount=req.amount,
             purpose=req.purpose.strip(),
@@ -285,38 +386,44 @@ def request_trip_claim(req: CreateTripClaimRequest, background_tasks: Background
     return {
         "status": "success",
         "message": "Pengajuan berkas perjalanan bisnis berhasil dibuat.",
-        "claimId": ref.id
+        "claimId": claim_id
     }
 
 @router.patch("/{claim_id}/audit")
-def audit_trip_claim(claim_id: str, req: AuditTripClaimRequest, background_tasks: BackgroundTasks):
+def audit_trip_claim(
+    claim_id: str,
+    req: AuditTripClaimRequest,
+    background_tasks: BackgroundTasks,
+    uid: str = Depends(get_current_uid),
+    db: Session = Depends(get_db),
+):
+    actor = db.query(User).filter(or_(User.id == uid, User.uid == uid)).first()
+    actor_role = str(actor.role if actor else "").strip().lower().replace("_", "-")
+    if actor is None or actor_role not in {"admin", "hr"}:
+        raise HTTPException(status_code=403, detail="Hanya HR/Admin yang dapat memproses klaim.")
     if req.status not in ["APPROVED", "REJECTED"]:
         raise HTTPException(status_code=400, detail="Status audit tidak valid.")
 
-    db = get_db()
-    ref = db.collection("business_trips").document(claim_id)
-    doc = ref.get()
-
-    if not doc.exists:
+    claim = db.query(BusinessTrip).filter(BusinessTrip.id == claim_id).first()
+    if claim is None:
         raise HTTPException(status_code=404, detail="Data pengajuan tidak ditemukan.")
 
-    claim_data = doc.to_dict() or {}
+    claim.status = req.status
+    extra_data = dict(claim.extra_data or {})
+    extra_data["auditedAt"] = datetime.now(timezone.utc).isoformat()
+    claim.extra_data = extra_data
+    db.commit()
 
-    ref.update({
-        "status": req.status,
-        "auditedAt": google_firestore.SERVER_TIMESTAMP
-    })
-
-    user_email = claim_data.get("userEmail")
+    user_email = claim.user_email
     if user_email and "@" in user_email:
         background_tasks.add_task(
             send_expand_claim_status_email,
             employee_email=user_email,
-            employee_name=claim_data.get("userName") or "Karyawan",
+            employee_name=claim.user_name or "Karyawan",
             status=req.status,
-            claim_type=claim_data.get("type") or "Expand",
-            amount=float(claim_data.get("amount") or 0),
-            purpose=claim_data.get("purpose") or "",
+            claim_type=claim.type or "Expand",
+            amount=float(claim.amount or 0),
+            purpose=claim.purpose or "",
         )
 
     return {
@@ -325,51 +432,60 @@ def audit_trip_claim(claim_id: str, req: AuditTripClaimRequest, background_tasks
     }
 
 @router.post("/finance/bulk-approve")
-def finance_bulk_approve(req: BulkApproveRequest, background_tasks: BackgroundTasks):
+def finance_bulk_approve(
+    req: BulkApproveRequest,
+    background_tasks: BackgroundTasks,
+    uid: str = Depends(get_current_uid),
+    db: Session = Depends(get_db),
+):
     """
     Endpoint Backend untuk memproses massal klaim (Bulk Approve) dari HR/Finance
     sekaligus mencatat nominal pencairan.
     """
-    db = get_db()
-    batch = db.batch()
-    
     processed_count = 0
-    total_net_payout = 0
+    total_net_payout = 0.0
     approved_claims_list = []
 
     try:
-        for claim_id in req.claim_ids:
-            claim_ref = db.collection("business_trips").document(claim_id)
-            claim_doc = claim_ref.get()
-
-            if not claim_doc.exists:
+        actor = db.query(User).filter(or_(User.id == uid, User.uid == uid)).first()
+        actor_role = str(actor.role if actor else "").strip().lower().replace("_", "-")
+        if actor is None or actor_role not in {"admin", "hr"}:
+            raise HTTPException(status_code=403, detail="Hanya HR/Admin yang dapat memproses pencairan.")
+        claims = (
+            db.query(BusinessTrip)
+            .filter(BusinessTrip.id.in_(req.claim_ids))
+            .all()
+        )
+        claim_by_id = {claim.id: claim for claim in claims}
+        for claim_id in dict.fromkeys(req.claim_ids):
+            claim = claim_by_id.get(claim_id)
+            if claim is None:
                 continue
-                
-            data = claim_doc.to_dict()
-                
-            assert data is not None
-            gross_amount = data.get("amount", 0)
-
-            batch.update(claim_ref, {
-                "status": "APPROVED",
-                "approvedAmount": gross_amount,
-                "netTransferred": gross_amount,
-                "financeApprovedBy": req.approved_by,
-                "processedByFinanceAt": google_firestore.SERVER_TIMESTAMP
-            })
-            
+            gross_amount = float(claim.amount or 0)
+            claim.status = "APPROVED"
+            extra_data = dict(claim.extra_data or {})
+            extra_data.update(
+                {
+                    "approvedAmount": gross_amount,
+                    "netTransferred": gross_amount,
+                    "financeApprovedBy": uid,
+                    "processedByFinanceAt": datetime.now(timezone.utc).isoformat(),
+                }
+            )
+            claim.extra_data = extra_data
             processed_count += 1
             total_net_payout += gross_amount
-            approved_claims_list.append({
-                "claimId": claim_id,
-                "userEmail": data.get("userEmail"),
-                "userName": data.get("userName") or "Karyawan",
-                "type": data.get("type") or "Expand",
-                "amount": gross_amount,
-                "purpose": data.get("purpose") or "",
-            })
-
-        batch.commit()
+            approved_claims_list.append(
+                {
+                    "claimId": claim_id,
+                    "userEmail": claim.user_email,
+                    "userName": claim.user_name or "Karyawan",
+                    "type": claim.type or "Expand",
+                    "amount": gross_amount,
+                    "purpose": claim.purpose or "",
+                }
+            )
+        db.commit()
 
         # Kirim email notifikasi pencairan expand ke setiap karyawan
         for c in approved_claims_list:
@@ -383,7 +499,7 @@ def finance_bulk_approve(req: BulkApproveRequest, background_tasks: BackgroundTa
                     amount=c["amount"],
                     approved_amount=c["amount"],
                     purpose=c["purpose"],
-                    approver_notes=f"Disetujui dan dicairkan oleh Finance ({req.approved_by})",
+                    approver_notes=f"Disetujui dan dicairkan oleh Finance ({actor.full_name or uid})",
                 )
 
         return {
@@ -392,5 +508,10 @@ def finance_bulk_approve(req: BulkApproveRequest, background_tasks: BackgroundTa
             "total_net_payout": total_net_payout
         }
 
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except SQLAlchemyError as e:
+        db.rollback()
+        logger.exception("Bulk approval update failed in PostgreSQL.")
+        raise HTTPException(
+            status_code=503,
+            detail="Proses persetujuan klaim sementara tidak tersedia.",
+        ) from e

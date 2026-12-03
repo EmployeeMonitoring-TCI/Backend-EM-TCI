@@ -1,11 +1,41 @@
 services:
-  backend:
-    build: .
-    ports:
-      - "12046:12046"
-    env_file:
-      - path: .env
-        required: false
-    volumes:
-      - ./serviceAccountKey.json:/app/serviceAccountKey.json:ro
+  postgres:
+    image: postgres:16-alpine
+    container_name: postgres_db
     restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in .env}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build:
+      context: .
+    container_name: fastapi_backend
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      APP_FILE_STORAGE_DIR: /app/uploads
+      DATABASE_URL: ${DATABASE_URL_DOCKER:?Set DATABASE_URL_DOCKER in .env to use host postgres}
+      GOOGLE_APPLICATION_CREDENTIALS: /app/serviceAccountKey.json
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./uploads:/app/uploads
+      - ./serviceAccountKey.json:/app/serviceAccountKey.json:ro
+    ports:
+      - "127.0.0.1:8000:12046"
+
+volumes:
+  pgdata:

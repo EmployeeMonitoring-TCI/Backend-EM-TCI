@@ -1,19 +1,15 @@
-from fastapi import APIRouter, HTTPException, BackgroundTasks
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel
-import random
+import secrets
 from datetime import datetime, timedelta, timezone
-import firebase_admin
-from firebase_admin import firestore
-from google.cloud import firestore as google_firestore
-from google.cloud.firestore_v1.base_query import FieldFilter
+from sqlalchemy import or_
+from sqlalchemy.orm import Session
+from database import get_db
+from models import OtpCode, User
 from services.whatsapp import send_whatsapp_message
 from services.mailer import send_account_registration_submitted_email, SENDER_EMAIL
 
 router = APIRouter(prefix="/api/otp", tags=["OTP Security"])
-
-def get_db():
-    app = firebase_admin.get_app()
-    return firestore.client(app=app)
 
 class RequestOTP(BaseModel):
     userId: str
@@ -24,27 +20,26 @@ class VerifyOTP(BaseModel):
     otpCode: str
 
 @router.post("/send")
-def request_otp(req: RequestOTP):
+def request_otp(req: RequestOTP, db: Session = Depends(get_db)):
     """
     Membuat kode OTP 6 digit dan mengirimi pesan WhatsApp
     """
-    db = get_db()
-    
     # Generate 6 digit angka acak
-    otp_code = str(random.randint(100000, 999999))
+    otp_code = str(secrets.randbelow(900000) + 100000)
     
     # Set waktu kadaluarsa 5 menit dari sekarang
     expires_at = datetime.now(timezone.utc) + timedelta(minutes=5)
 
-    # Simpan OTP ke Firestore 'otp_codes/{userId}'
-    otp_ref = db.collection("otp_codes").document(req.userId)
-    otp_ref.set({
-        "userId": req.userId,
-        "phoneNumber": req.phoneNumber,
-        "otpCode": otp_code,
-        "expiresAt": expires_at.isoformat(),
-        "createdAt": google_firestore.SERVER_TIMESTAMP
-    })
+    otp = db.query(OtpCode).filter(OtpCode.id == req.userId).one_or_none()
+    if otp is None:
+        otp = OtpCode(id=req.userId)
+        db.add(otp)
+    otp.user_id = req.userId
+    otp.phone_number = req.phoneNumber
+    otp.otp_code = otp_code
+    otp.created_at = datetime.now(timezone.utc)
+    otp.expires_at = expires_at
+    db.commit()
 
     # Kirim pesan via WhatsApp API
     wa_response = send_whatsapp_message(req.phoneNumber, otp_code)
@@ -56,64 +51,56 @@ def request_otp(req: RequestOTP):
     }
 
 @router.post("/verify")
-def verify_otp(req: VerifyOTP, background_tasks: BackgroundTasks):
+def verify_otp(
+    req: VerifyOTP,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
     """
     Memvalidasi kode OTP yang diinputkan pengguna
     """
-    db = get_db()
-    otp_ref = db.collection("otp_codes").document(req.userId)
-    otp_doc = otp_ref.get()
+    otp = db.query(OtpCode).filter(OtpCode.id == req.userId).one_or_none()
 
-    if not otp_doc.exists:
+    if otp is None or not otp.otp_code or not otp.expires_at:
         raise HTTPException(status_code=400, detail="Kode OTP tidak ditemukan atau belum diminta.")
 
-    otp_data = otp_doc.to_dict()
-    
     # 1. Cek Batas Waktu Expired
-    expires_at = datetime.fromisoformat(otp_data["expiresAt"]) # type: ignore
+    expires_at = otp.expires_at
     if expires_at.tzinfo is None:
         expires_at = expires_at.replace(tzinfo=timezone.utc)
     if datetime.now(timezone.utc) > expires_at:
         raise HTTPException(status_code=400, detail="Kode OTP sudah kadaluarsa. Silakan minta kode baru.")
 
     # 2. Cek Kesesuaian Kode
-    if otp_data["otpCode"] != req.otpCode.strip(): # type: ignore
+    if otp.otp_code != req.otpCode.strip():
         raise HTTPException(status_code=400, detail="Kode OTP yang Anda masukkan salah.")
 
     # OTP hanya memverifikasi nomor. Akun tetap menunggu keputusan HR.
-    user_ref = db.collection("users").document(req.userId)
-    user_doc = user_ref.get()
-    if not user_doc.exists:
+    user = db.query(User).filter(or_(User.id == req.userId, User.uid == req.userId)).first()
+    if user is None:
         raise HTTPException(
             status_code=404,
             detail="Data akun tidak ditemukan. Silakan ulangi proses registrasi.",
         )
 
     try:
-        user_ref.update({
-            "status": "pending_approval",
-            "isPhoneVerified": True,
-            "verifiedAt": google_firestore.SERVER_TIMESTAMP
-        })
+        user.status = "pending_approval"
+        user.is_phone_verified = True
+        user.verified_at = datetime.now(timezone.utc)
 
         # Notifikasi Email ke HRD/Admin bahwa ada akun baru yang menunggu approval
-        user_data = user_doc.to_dict() or {}
-        emp_name = user_data.get("fullName") or "Calon Karyawan"
-        emp_email = user_data.get("email") or ""
-        emp_phone = user_data.get("phone") or req.phoneNumber
-        emp_dept = user_data.get("departmentId") or ""
-        emp_id = user_data.get("employeeId") or ""
+        emp_name = user.full_name or "Calon Karyawan"
+        emp_email = user.email or ""
+        emp_phone = user.phone or req.phoneNumber
+        emp_dept = user.department_id or ""
+        emp_id = user.employee_id or ""
 
         admin_emails = [SENDER_EMAIL] if SENDER_EMAIL else []
-        try:
-            users_ref = db.collection("users")
-            for r in ["hr", "admin"]:
-                for u in users_ref.where(filter=FieldFilter("role", "==", r)).stream():
-                    em = (u.to_dict() or {}).get("email")
-                    if em and "@" in em and em.lower().strip() not in admin_emails:
-                        admin_emails.append(em.lower().strip())
-        except Exception:
-            pass
+        admin_users = db.query(User).filter(User.role.in_(["hr", "admin"])).all()
+        for admin_user in admin_users:
+            email = (admin_user.email or "").strip().lower()
+            if email and "@" in email and email not in admin_emails:
+                admin_emails.append(email)
 
         if admin_emails and emp_email:
             background_tasks.add_task(
@@ -125,14 +112,15 @@ def verify_otp(req: VerifyOTP, background_tasks: BackgroundTasks):
                 department_id=emp_dept,
                 employee_id=emp_id,
             )
+        db.delete(otp)
+        db.commit()
     except Exception as error:
+        db.rollback()
         raise HTTPException(
             status_code=500,
             detail=f"Gagal memperbarui status akun: {error}",
         )
 
-    # Hapus dokumen OTP setelah berhasil diverifikasi
-    otp_ref.delete()
     return {
         "status": "success",
         "message": "Akun berhasil diverifikasi!"

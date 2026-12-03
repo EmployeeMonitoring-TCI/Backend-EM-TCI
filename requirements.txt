@@ -1,5 +1,6 @@
 fastapi
 uvicorn[standard]
+websockets>=10.4,<16
 firebase-admin
 python-dotenv
 requests
@@ -11,3 +12,5 @@ fpdf2
 python-multipart
 pydantic[email]
 msvc-runtime; platform_system == "Windows"
+psycopg[binary,pool]>=3.2,<4
+SQLAlchemy>=2.0,<3.0

@@ -10,10 +10,13 @@ from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.routing import APIRoute
 from firebase_admin import credentials
+from dotenv import load_dotenv
+
+load_dotenv()
 
 app = FastAPI(title="Tri Cipta Integra API")
 
-CREDENTIAL_PATH = "serviceAccountKey.json"
+CREDENTIAL_PATH = os.getenv("GOOGLE_APPLICATION_CREDENTIALS", "serviceAccountKey.json")
 
 app.add_middleware(
     CORSMiddleware,
@@ -32,7 +35,7 @@ except ValueError:
         {"storageBucket": "employeemonitoring-c76543.firebasestorage.app"},
     )
 
-from routes import auth, attendance, face, task, employee, profile, otp, notifications
+from routes import auth, attendance, face, task, employee, profile, otp, notifications, in_app_notifications, domain_api
 import importlib.util
 from pathlib import Path
 
@@ -55,17 +58,19 @@ all_routers = [
     task.router_projects,
     task.router,
     employee.router,
+    employee.approval_history_router,
     profile.router,
     profile.legacy_router,
     otp.router,
     business_trip_route.router,
     notifications.router,
+    in_app_notifications.router,
+    domain_api.router,
 ]
 
 for router in all_routers:
     app.include_router(router)
-    app.include_router(router, prefix="/api")
-    
+
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("main:app", host="0.0.0.0", port=12046, reload=True)
+    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
