@@ -27,9 +27,11 @@ from models import (
 )
 from routes.profile import get_current_uid
 from services.task_relations import (
+    conversation_task_groups,
     conversation_group_id,
     conversation_root_id,
     conversation_tasks,
+    related_task_groups,
     related_tasks,
     relation_group_id,
 )
@@ -281,7 +283,13 @@ def _visible(model_key: str, record: Any, ctx: dict[str, Any], db: Session) -> b
     return _is_admin(ctx)
 
 
-def _serialize(model_key: str, record: Any, db: Optional[Session] = None) -> dict[str, Any]:
+def _serialize(
+    model_key: str,
+    record: Any,
+    db: Optional[Session] = None,
+    related_groups: Optional[dict[str, list[Task]]] = None,
+    conversation_groups: Optional[dict[str, list[Task]]] = None,
+) -> dict[str, Any]:
     data = dict(record.extra_data or {}) if hasattr(record, "extra_data") else {}
     for column in record.__table__.columns:
         name = column.name
@@ -301,7 +309,11 @@ def _serialize(model_key: str, record: Any, db: Optional[Session] = None) -> dic
         data.setdefault("sharedAssigneeIds", [])
         data.setdefault("sharedAssignees", [])
         if db is not None:
-            group = related_tasks(record, db)
+            group = (
+                related_groups.get(record.id, [record])
+                if related_groups is not None
+                else related_tasks(record, db)
+            )
             if len(group) > 1:
                 data["relatedTaskIds"] = [item.id for item in group if item.id != record.id]
                 data["relationGroupId"] = min(item.id for item in group)
@@ -324,7 +336,16 @@ def _serialize(model_key: str, record: Any, db: Optional[Session] = None) -> dic
                     for item in sorted(group, key=lambda candidate: candidate.id)
                     if item.id != record.id
                 ]
-            conversation_id = conversation_group_id(record, db)
+            conversation_group = (
+                conversation_groups.get(record.id, [record])
+                if conversation_groups is not None
+                else conversation_tasks(record, db)
+            )
+            conversation_id = (
+                min(item.id for item in conversation_group)
+                if len(conversation_group) > 1
+                else None
+            )
             if conversation_id:
                 data["conversationGroupId"] = conversation_id
     elif model_key in {"task-daily-reports", "task-backlogs", "task-backlog-history"} and db is not None:
@@ -526,8 +547,19 @@ def _list_records(
     rows = query.all()
     max_items = min(max(limit, 1), 500)
     visible_rows = [row for row in rows if _visible(model_key, row, ctx, db)]
+    related_groups = related_task_groups(rows) if model_key == "tasks" else None
+    conversation_groups = conversation_task_groups(rows) if model_key == "tasks" else None
     return {
-        "data": [_serialize(model_key, row, db) for row in visible_rows[:max_items]]
+        "data": [
+            _serialize(
+                model_key,
+                row,
+                db,
+                related_groups=related_groups,
+                conversation_groups=conversation_groups,
+            )
+            for row in visible_rows[:max_items]
+        ]
     }
 
 

@@ -220,6 +220,18 @@ class DomainApiTests(unittest.TestCase):
             ["task-owned"],
         )
 
+    def test_task_collection_precomputes_relation_groups_before_serializing_rows(self):
+        with patch(
+            "routes.domain_api.related_tasks",
+            side_effect=AssertionError("Task list should use precomputed relation groups."),
+        ), patch(
+            "routes.domain_api.conversation_tasks",
+            side_effect=AssertionError("Task list should use precomputed conversation groups."),
+        ):
+            response = self.client.get("/api/tasks")
+
+        self.assertEqual(response.status_code, 200)
+
     def test_collection_requires_firebase_bearer_authentication(self):
         unauthenticated = FastAPI()
         unauthenticated.include_router(router)
