@@ -22,7 +22,7 @@ from models import (
     User,
     Project,
 )
-from routes.domain_api import router
+from routes.domain_api import _values, router
 from routes.employee import (
     AdminUserCreate,
     ApprovalDecision,
@@ -220,6 +220,15 @@ class DomainApiTests(unittest.TestCase):
             ["task-owned"],
         )
 
+    def test_optional_blank_date_fields_become_null_for_postgres(self):
+        values, _ = _values(Project, {
+            "startDate": "",
+            "deadline": "2026-12-03",
+        })
+
+        self.assertIsNone(values["start_date"])
+        self.assertEqual(values["deadline"], date(2026, 12, 3))
+
     def test_task_collection_precomputes_relation_groups_before_serializing_rows(self):
         with patch(
             "routes.domain_api.related_tasks",
@@ -231,6 +240,62 @@ class DomainApiTests(unittest.TestCase):
             response = self.client.get("/api/tasks")
 
         self.assertEqual(response.status_code, 200)
+
+    def test_backlog_collection_reuses_task_context_for_visibility_and_serialization(self):
+        with patch(
+            "routes.domain_api.conversation_tasks",
+            side_effect=AssertionError("Backlog list should use precomputed conversation groups."),
+        ):
+            response = self.client.get("/api/task-backlogs")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [item["id"] for item in response.json()["data"]],
+            ["backlog-owned"],
+        )
+
+    def test_scoped_backlog_collection_includes_related_task_messages_only(self):
+        self.db.rows[Task][0].related_task_id = "task-related"
+        self.db.add(Task(
+            id="task-related",
+            title="Related task",
+            user_id="uid-2",
+            user_email="other@example.com",
+            related_task_id="task-owned",
+            extra_data={},
+        ))
+        self.db.add(TaskBacklog(
+            id="backlog-related",
+            task_id="task-related",
+            root_task_id="task-owned",
+            sender_uid="uid-2",
+            sender_name="Employee Two",
+            sender_email="other@example.com",
+            sender_role="employee",
+            message="Related task message",
+            read_by=[],
+            extra_data={},
+        ))
+        self.db.add(TaskBacklog(
+            id="backlog-private",
+            task_id="task-other",
+            root_task_id="task-other",
+            sender_uid="uid-2",
+            sender_name="Other Employee",
+            sender_email="other@example.com",
+            sender_role="employee",
+            message="Private task message",
+            read_by=[],
+            extra_data={},
+        ))
+
+        response = self.client.get("/api/task-backlogs?taskId=task-owned")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            {item["id"] for item in response.json()["data"]},
+            {"backlog-owned", "backlog-related"},
+        )
 
     def test_collection_requires_firebase_bearer_authentication(self):
         unauthenticated = FastAPI()

@@ -33,7 +33,6 @@ from services.task_relations import (
     conversation_tasks,
     related_task_groups,
     related_tasks,
-    relation_group_id,
 )
 from services.file_storage import (
     decode_base64_payload,
@@ -249,29 +248,55 @@ def _manager_can_access_owner(db: Session, owner_id: str, ctx: dict[str, Any]) -
     return bool(owner and owner_department == ctx["department_id"])
 
 
-def _visible(model_key: str, record: Any, ctx: dict[str, Any], db: Session) -> bool:
+def _conversation_members(
+    task: Task,
+    db: Session,
+    conversation_groups: Optional[dict[str, list[Task]]] = None,
+) -> list[Task]:
+    if conversation_groups is not None:
+        return conversation_groups.get(task.id, [task])
+    return conversation_tasks(task, db)
+
+
+def _visible(
+    model_key: str,
+    record: Any,
+    ctx: dict[str, Any],
+    db: Session,
+    task_by_id: Optional[dict[str, Task]] = None,
+    conversation_groups: Optional[dict[str, list[Task]]] = None,
+) -> bool:
     if model_key == "tasks":
         return _task_visible(record, ctx)
     if model_key == "projects" or model_key == "clients":
         return True
     if model_key == "task-daily-reports":
-        task = db.query(Task).filter(Task.id == record.task_id).first() if record.task_id else None
+        task = (
+            task_by_id.get(record.task_id)
+            if task_by_id is not None and record.task_id
+            else db.query(Task).filter(Task.id == record.task_id).first() if record.task_id else None
+        )
+        related_task_is_visible = task is not None and any(
+            _task_visible(candidate, ctx)
+            for candidate in _conversation_members(task, db, conversation_groups)
+        )
         return (
             _is_admin(ctx)
-            or (_is_leader(ctx) and task is not None and any(
-                _task_visible(candidate, ctx) for candidate in conversation_tasks(task, db)
-            ))
+            or (_is_leader(ctx) and related_task_is_visible)
             or record.employee_id in {ctx["uid"], ctx["user"].employee_id}
             or (ctx["email"] and (record.employee_email or "").lower() == ctx["email"])
-            or (task is not None and any(
-                _task_visible(candidate, ctx) for candidate in conversation_tasks(task, db)
-            ))
+            or related_task_is_visible
         )
     if model_key in {"task-backlogs", "task-backlog-history"}:
         task_id = record.task_id
-        task = db.query(Task).filter(Task.id == task_id).first() if task_id else None
+        task = (
+            task_by_id.get(task_id)
+            if task_by_id is not None and task_id
+            else db.query(Task).filter(Task.id == task_id).first() if task_id else None
+        )
         return task is not None and any(
-            _task_visible(candidate, ctx) for candidate in conversation_tasks(task, db)
+            _task_visible(candidate, ctx)
+            for candidate in _conversation_members(task, db, conversation_groups)
         )
     if model_key in {"leave-requests", "business-trips"}:
         owner_id = _record_owner(record)
@@ -289,6 +314,7 @@ def _serialize(
     db: Optional[Session] = None,
     related_groups: Optional[dict[str, list[Task]]] = None,
     conversation_groups: Optional[dict[str, list[Task]]] = None,
+    task_by_id: Optional[dict[str, Task]] = None,
 ) -> dict[str, Any]:
     data = dict(record.extra_data or {}) if hasattr(record, "extra_data") else {}
     for column in record.__table__.columns:
@@ -309,6 +335,12 @@ def _serialize(
         data.setdefault("sharedAssigneeIds", [])
         data.setdefault("sharedAssignees", [])
         if db is not None:
+            if related_groups is None or conversation_groups is None:
+                task_rows = db.query(Task).all()
+                if related_groups is None:
+                    related_groups = related_task_groups(task_rows)
+                if conversation_groups is None:
+                    conversation_groups = conversation_task_groups(task_rows)
             group = (
                 related_groups.get(record.id, [record])
                 if related_groups is not None
@@ -349,10 +381,17 @@ def _serialize(
             if conversation_id:
                 data["conversationGroupId"] = conversation_id
     elif model_key in {"task-daily-reports", "task-backlogs", "task-backlog-history"} and db is not None:
-        task = db.query(Task).filter(Task.id == getattr(record, "task_id", None)).first()
+        if task_by_id is None or conversation_groups is None:
+            task_rows = db.query(Task).all()
+            if task_by_id is None:
+                task_by_id = {candidate.id: candidate for candidate in task_rows}
+            if conversation_groups is None:
+                conversation_groups = conversation_task_groups(task_rows)
+        task = task_by_id.get(getattr(record, "task_id", None))
         if task is not None:
-            group_id = conversation_group_id(task, db) or relation_group_id(task, db)
-            if group_id:
+            group = conversation_groups.get(task.id, [task])
+            if len(group) > 1:
+                group_id = min(item.id for item in group)
                 data["rootTaskId"] = group_id
     return data
 
@@ -395,11 +434,14 @@ def _values(model: Any, payload: dict[str, Any]) -> tuple[dict[str, Any], dict[s
             snake = re.sub(r"(?<!^)(?=[A-Z])", "_", key).lower()
             name = snake if snake in columns else ""
         if name and name in columns:
-            if name in {"start_date", "end_date", "deadline", "work_date", "claim_date"} and value:
-                try:
-                    value = date.fromisoformat(str(value)[:10])
-                except ValueError as error:
-                    raise HTTPException(status_code=400, detail=f"Tanggal {key} tidak valid.") from error
+            if name in {"start_date", "end_date", "deadline", "work_date", "claim_date"}:
+                if isinstance(value, str) and not value.strip():
+                    value = None
+                elif value is not None:
+                    try:
+                        value = date.fromisoformat(str(value)[:10])
+                    except ValueError as error:
+                        raise HTTPException(status_code=400, detail=f"Tanggal {key} tidak valid.") from error
             values[name] = value
         elif key not in {"extraData", "extra_data"}:
             extra[key] = value
@@ -536,7 +578,19 @@ def _list_records(
     ctx = _context(db, uid)
     model = MODELS[model_key]
     query = db.query(model)
-    if task_id and hasattr(model, "task_id"):
+    task_rows_for_context: Optional[list[Task]] = None
+    scoped_task_ids: Optional[set[str]] = None
+    if task_id and model_key in {"task-daily-reports", "task-backlogs", "task-backlog-history"}:
+        task_rows_for_context = db.query(Task).all()
+        group = conversation_task_groups(task_rows_for_context).get(task_id, [])
+        scoped_task_ids = {task.id for task in group} or {task_id}
+    if task_id and hasattr(model, "task_id") and scoped_task_ids is not None:
+        task_filter = model.task_id.in_(scoped_task_ids)
+        if model_key in {"task-backlogs", "task-backlog-history"}:
+            query = query.filter(or_(task_filter, model.root_task_id.in_(scoped_task_ids)))
+        else:
+            query = query.filter(task_filter)
+    elif task_id and hasattr(model, "task_id"):
         query = query.filter(model.task_id == task_id)
     if root_task_id and hasattr(model, "root_task_id"):
         query = query.filter(model.root_task_id == root_task_id)
@@ -546,9 +600,31 @@ def _list_records(
         query = query.filter(model.status == status)
     rows = query.all()
     max_items = min(max(limit, 1), 500)
-    visible_rows = [row for row in rows if _visible(model_key, row, ctx, db)]
-    related_groups = related_task_groups(rows) if model_key == "tasks" else None
-    conversation_groups = conversation_task_groups(rows) if model_key == "tasks" else None
+    uses_task_context = model_key in {
+        "tasks",
+        "task-daily-reports",
+        "task-backlogs",
+        "task-backlog-history",
+    }
+    if model_key == "tasks":
+        task_rows = rows
+    elif task_rows_for_context is not None:
+        task_rows = task_rows_for_context
+    elif uses_task_context:
+        task_rows = db.query(Task).all()
+    else:
+        task_rows = None
+    task_by_id = (
+        {task.id: task for task in task_rows}
+        if task_rows is not None
+        else None
+    )
+    related_groups = related_task_groups(task_rows) if model_key == "tasks" else None
+    conversation_groups = conversation_task_groups(task_rows) if task_rows is not None else None
+    visible_rows = [
+        row for row in rows
+        if _visible(model_key, row, ctx, db, task_by_id, conversation_groups)
+    ]
     return {
         "data": [
             _serialize(
@@ -557,6 +633,7 @@ def _list_records(
                 db,
                 related_groups=related_groups,
                 conversation_groups=conversation_groups,
+                task_by_id=task_by_id,
             )
             for row in visible_rows[:max_items]
         ]
