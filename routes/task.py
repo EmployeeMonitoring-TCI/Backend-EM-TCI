@@ -368,9 +368,7 @@ def create_leader_assignment(
                 or ""
             ).strip()
             if employee_id == assigned_to_id:
-                if department_id and department_id != employee_department_id:
-                    raise HTTPException(status_code=400, detail="Department assignment tidak sesuai dengan data employee.")
-                department_id = employee_department_id
+                department_id = employee_department_id or department_id
             employees.append({
                 "id": employee_id,
                 "fullName": str((assigned_employee or {}).get("fullName") or (assigned_employee or {}).get("name") or employee_email).strip(),

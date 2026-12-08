@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from datetime import date
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from fastapi import BackgroundTasks, FastAPI
 from fastapi.testclient import TestClient
@@ -297,6 +297,40 @@ class DomainApiTests(unittest.TestCase):
             {"backlog-owned", "backlog-related"},
         )
 
+    def test_backlog_history_can_be_filtered_by_task_and_backlog(self):
+        self.db.add(TaskBacklogHistory(
+            id="history-owned",
+            task_id="task-owned",
+            root_task_id="task-owned",
+            backlog_id="backlog-owned",
+            action="edited",
+            actor_uid="uid-1",
+            actor_name="Employee One",
+            message="Old message",
+            extra_data={},
+        ))
+        self.db.add(TaskBacklogHistory(
+            id="history-other",
+            task_id="task-owned",
+            root_task_id="task-owned",
+            backlog_id="backlog-other",
+            action="edited",
+            actor_uid="uid-1",
+            actor_name="Employee One",
+            message="Different message",
+            extra_data={},
+        ))
+
+        response = self.client.get(
+            "/api/task-backlog-history?taskId=task-owned&backlogId=backlog-owned"
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [item["id"] for item in response.json()["data"]],
+            ["history-owned"],
+        )
+
     def test_collection_requires_firebase_bearer_authentication(self):
         unauthenticated = FastAPI()
         unauthenticated.include_router(router)
@@ -495,17 +529,52 @@ class DomainApiTests(unittest.TestCase):
         self.assertTrue(own_department_task.extra_data["isArchived"])
 
     def test_backlog_read_and_delete_use_supported_resource_routes(self):
-        marked = self.client.patch(
-            "/api/task-backlogs/backlog-owned",
-            json={"readBy": ["uid-1"]},
-        )
-        deleted = self.client.delete("/api/task-backlogs/backlog-owned")
+        with patch(
+            "routes.domain_api.in_app_notifications.publish",
+            new_callable=AsyncMock,
+        ) as publish:
+            marked = self.client.patch(
+                "/api/task-backlogs/backlog-owned",
+                json={"readBy": ["uid-1"]},
+            )
+            deleted = self.client.delete("/api/task-backlogs/backlog-owned")
 
         self.assertEqual(marked.status_code, 200)
         self.assertEqual(marked.json()["data"]["readBy"], ["uid-1"])
         self.assertEqual(deleted.status_code, 200)
         self.assertTrue(self.db.rows[TaskBacklog][0].extra_data["isDeleted"])
         self.assertEqual(self.db.rows[TaskBacklogHistory][0].action, "deleted")
+        self.assertEqual(
+            [call.args[1]["collection"] for call in publish.await_args_list],
+            ["task-backlogs", "task-backlog-history"],
+        )
+
+    def test_creating_a_daily_report_publishes_to_task_viewers(self):
+        self.db.rows[User].append(SimpleNamespace(
+            id="uid-unrelated",
+            uid="uid-unrelated",
+            role="employee",
+            email="unrelated@example.com",
+            department_id="dept-2",
+            full_name="Unrelated Employee",
+            extra_data={},
+        ))
+        with patch(
+            "routes.domain_api.in_app_notifications.publish",
+            new_callable=AsyncMock,
+        ) as publish:
+            response = self.client.post(
+                "/api/task-daily-reports",
+                json={"taskId": "task-owned", "description": "Completed API work"},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        publish.assert_awaited_once()
+        recipient_uid, event = publish.await_args.args
+        self.assertEqual(recipient_uid, "uid-1")
+        self.assertEqual(event["type"], "task-data-changed")
+        self.assertEqual(event["collection"], "task-daily-reports")
+        self.assertEqual(event["taskId"], "task-owned")
 
     def test_completing_a_related_task_completes_the_entire_relation_group(self):
         related_task = Task(

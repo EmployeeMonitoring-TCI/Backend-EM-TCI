@@ -5,6 +5,7 @@ firebase-admin
 python-dotenv
 requests
 face-recognition
+dblib
 numpy
 Pillow
 pandas

@@ -1,3 +1,4 @@
+import asyncio
 import os
 import re
 import uuid
@@ -6,7 +7,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any, Optional
 
-from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
@@ -26,6 +27,7 @@ from models import (
     User,
 )
 from routes.profile import get_current_uid
+from services import in_app_notifications
 from services.task_relations import (
     conversation_task_groups,
     conversation_group_id,
@@ -187,6 +189,120 @@ def _task_visible(task: Task, ctx: dict[str, Any]) -> bool:
     return ctx["uid"] in keys or ctx["uid"] in assignees or (
         bool(ctx["email"]) and ctx["email"] in emails
     )
+
+
+def _task_data_event_recipients(
+    task_id: str,
+    db: Session,
+) -> tuple[set[str], str | None, tuple[str, ...]]:
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if task is None:
+        return set(), None, ()
+
+    conversation_group = conversation_tasks(task, db)
+    identities: set[str] = set()
+    emails: set[str] = set()
+    for member in conversation_group:
+        identities.update(
+            str(value).strip()
+            for value in (
+                member.user_id,
+                member.assigned_to_id,
+                member.created_by_uid,
+                member.assigned_by_uid,
+                *(member.shared_assignee_ids or []),
+            )
+            if value and str(value).strip()
+        )
+        emails.update(
+            str(value).strip().lower()
+            for value in (
+                member.user_email,
+                member.assigned_to_email,
+                member.created_by_email,
+                member.assigned_by_email,
+            )
+            if value and str(value).strip()
+        )
+
+    candidate_filters = [
+        func.lower(User.role).in_(
+            ("admin", "hr", "leader", "lead", "lead-department", "lead_department")
+        )
+    ]
+    if identities:
+        candidate_filters.extend((User.id.in_(identities), User.uid.in_(identities)))
+    if emails:
+        candidate_filters.append(func.lower(User.email).in_(emails))
+
+    recipients: set[str] = set()
+    candidates = db.query(User).filter(or_(*candidate_filters)).all()
+    for user in candidates:
+        uid = str(user.uid or user.id or "").strip()
+        if not uid:
+            continue
+        extra = user.extra_data or {}
+        role = str(user.role or "").strip().lower().replace("_", "-")
+        ctx = {
+            "uid": uid,
+            "email": str(user.email or "").strip().lower(),
+            "role": role,
+            "department_id": str(
+                user.department_id
+                or extra.get("departmentId")
+                or extra.get("department")
+                or ""
+            ).strip(),
+        }
+        if any(_task_visible(member, ctx) for member in conversation_group):
+            recipients.add(uid)
+
+    root_task_id = (
+        min(member.id for member in conversation_group)
+        if len(conversation_group) > 1
+        else task.root_task_id or task.parent_task_id or task.id
+    )
+    return recipients, str(root_task_id), tuple(member.id for member in conversation_group)
+
+
+def _queue_task_data_events(
+    background_tasks: BackgroundTasks,
+    collection: str,
+    task_id: str,
+    db: Session,
+    backlog_id: str | None = None,
+    include_history: bool = False,
+) -> None:
+    recipients, root_task_id, task_ids = _task_data_event_recipients(task_id, db)
+    if not recipients or not root_task_id:
+        return
+
+    event = {
+        "type": "task-data-changed",
+        "collection": collection,
+        "taskId": task_id,
+        "taskIds": task_ids,
+        "rootTaskId": root_task_id,
+        "backlogId": backlog_id,
+    }
+    events = [event]
+    if include_history and collection == "task-backlogs":
+        events.append({**event, "collection": "task-backlog-history"})
+    background_tasks.add_task(
+        _publish_task_data_events,
+        tuple(recipients),
+        tuple(events),
+    )
+
+
+async def _publish_task_data_events(
+    recipients: tuple[str, ...],
+    events: tuple[dict[str, Any], ...],
+) -> None:
+    for event in events:
+        await asyncio.gather(
+            *(in_app_notifications.publish(uid, event) for uid in recipients)
+        )
 
 
 def _require_task(task_id: str, ctx: dict[str, Any], db: Session) -> Task:
@@ -574,6 +690,7 @@ def _list_records(
     employee_id: Optional[str] = None,
     status: Optional[str] = None,
     limit: int = 500,
+    backlog_id: Optional[str] = None,
 ) -> dict[str, Any]:
     ctx = _context(db, uid)
     model = MODELS[model_key]
@@ -594,6 +711,8 @@ def _list_records(
         query = query.filter(model.task_id == task_id)
     if root_task_id and hasattr(model, "root_task_id"):
         query = query.filter(model.root_task_id == root_task_id)
+    if backlog_id and model_key == "task-backlog-history":
+        query = query.filter(model.backlog_id == backlog_id)
     if employee_id and model_key == "task-daily-reports":
         query = query.filter(model.employee_id == employee_id)
     if status and hasattr(model, "status"):
@@ -991,20 +1110,44 @@ def _attach_crud(model_key: str, prefix: str) -> None:
         task_id: Optional[str] = Query(default=None, alias="taskId"),
         root_task_id: Optional[str] = Query(default=None, alias="rootTaskId"),
         employee_id: Optional[str] = Query(default=None, alias="employeeId"),
+        backlog_id: Optional[str] = Query(default=None, alias="backlogId"),
         status: Optional[str] = None,
         limit: int = 500,
         uid: str = Depends(get_current_uid),
         db: Session = Depends(get_db),
     ):
-        return _list_records(model_key, uid, db, task_id, root_task_id, employee_id, status, limit)
+        return _list_records(
+            model_key,
+            uid,
+            db,
+            task_id,
+            root_task_id,
+            employee_id,
+            status,
+            limit,
+            backlog_id,
+        )
 
     @router.post(prefix)
     def create_item(
+        background_tasks: BackgroundTasks,
         payload: dict[str, Any] = Body(...),
         uid: str = Depends(get_current_uid),
         db: Session = Depends(get_db),
     ):
-        return _create(model_key, payload, uid, db)
+        result = _create(model_key, payload, uid, db)
+        if model_key in {"task-backlogs", "task-daily-reports"}:
+            data = result.get("data") or {}
+            task_id = str(data.get("taskId") or "")
+            if task_id:
+                _queue_task_data_events(
+                    background_tasks,
+                    model_key,
+                    task_id,
+                    db,
+                    backlog_id=str(data.get("id") or "") or None,
+                )
+        return result
 
     @router.get(f"{prefix}/{{record_id}}")
     def get_item(
@@ -1022,20 +1165,50 @@ def _attach_crud(model_key: str, prefix: str) -> None:
 
     @router.patch(f"{prefix}/{{record_id}}")
     def patch_item(
+        background_tasks: BackgroundTasks,
         record_id: str,
         payload: dict[str, Any] = Body(...),
         uid: str = Depends(get_current_uid),
         db: Session = Depends(get_db),
     ):
-        return _update(model_key, record_id, payload, uid, db)
+        result = _update(model_key, record_id, payload, uid, db)
+        if model_key in {"task-backlogs", "task-daily-reports"} and not (
+            model_key == "task-backlogs" and "readBy" in payload and "message" not in payload
+        ):
+            data = result.get("data") or {}
+            task_id = str(data.get("taskId") or "")
+            if task_id:
+                _queue_task_data_events(
+                    background_tasks,
+                    model_key,
+                    task_id,
+                    db,
+                    backlog_id=record_id if model_key == "task-backlogs" else None,
+                    include_history=model_key == "task-backlogs" and "message" in payload,
+                )
+        return result
 
     @router.delete(f"{prefix}/{{record_id}}")
     def delete_item(
+        background_tasks: BackgroundTasks,
         record_id: str,
         uid: str = Depends(get_current_uid),
         db: Session = Depends(get_db),
     ):
-        return _delete(model_key, record_id, uid, db)
+        record = None
+        if model_key == "task-backlogs":
+            record = db.query(MODELS[model_key]).filter(MODELS[model_key].id == record_id).first()
+        result = _delete(model_key, record_id, uid, db)
+        if model_key == "task-backlogs" and record is not None and record.task_id:
+            _queue_task_data_events(
+                background_tasks,
+                model_key,
+                str(record.task_id or ""),
+                db,
+                backlog_id=record_id,
+                include_history=True,
+            )
+        return result
 
 
 for _key, _prefix in (
@@ -1146,7 +1319,8 @@ def list_task_attachments(
     if not target_task_id:
         raise HTTPException(status_code=400, detail="Task wajib diisi.")
     task = _require_task(target_task_id, ctx, db)
-    rows = db.query(TaskAttachment).filter(TaskAttachment.task_id == task.id).all()
+    group_ids = [item.id for item in conversation_tasks(task, db)] or [task.id]
+    rows = db.query(TaskAttachment).filter(TaskAttachment.task_id.in_(group_ids)).all()
     return {
         "data": [
             _attachment_metadata(row, "/api/task-attachments")
@@ -1165,7 +1339,11 @@ def download_task_attachment(
     attachment = db.query(TaskAttachment).filter(TaskAttachment.id == attachment_id).first()
     if attachment is None:
         raise HTTPException(status_code=404, detail="Lampiran tidak ditemukan.")
-    _require_task(attachment.task_id, ctx, db)
+    task = db.query(Task).filter(Task.id == attachment.task_id).first()
+    if task is None:
+        raise HTTPException(status_code=404, detail="Task tidak ditemukan.")
+    if not any(_task_visible(candidate, ctx) for candidate in conversation_tasks(task, db)):
+        raise HTTPException(status_code=403, detail="Anda tidak memiliki akses ke lampiran ini.")
     if not file_path(attachment.id).is_file():
         raise HTTPException(status_code=404, detail="File lampiran tidak ditemukan pada penyimpanan.")
     name = os.path.basename((attachment.name or "attachment").replace("\\", "/"))
