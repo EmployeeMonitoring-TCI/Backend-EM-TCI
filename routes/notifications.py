@@ -404,6 +404,21 @@ def notify_daily_report_submitted(
     if not leader_recipients:
         logger.warning("Tidak ada email Leader yang ditemukan untuk task %s.", req.taskId)
 
+    report_author = req.employeeEmail.strip().lower()
+    inbox_recipients = [
+        email for email in leader_recipients
+        if email != report_author
+    ]
+    for email in find_task_participant_emails(
+        req.taskId,
+        req.rootTaskId,
+        report_author,
+        db,
+    ):
+        clean_email = email.strip().lower()
+        if clean_email and clean_email != report_author and clean_email not in inbox_recipients:
+            inbox_recipients.append(clean_email)
+
     def run_send():
         try:
             if leader_recipients:
@@ -428,7 +443,7 @@ def notify_daily_report_submitted(
     background_tasks.add_task(run_send)
     background_tasks.add_task(
         persist_in_app_notifications,
-        leader_recipients,
+        inbox_recipients,
         f"Daily task dikirim: {req.taskTitle}",
         f"{req.employeeName} telah mengirim daily task.",
         "daily-report",
