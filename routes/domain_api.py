@@ -415,6 +415,8 @@ def _visible(
             for candidate in _conversation_members(task, db, conversation_groups)
         )
     if model_key in {"leave-requests", "business-trips"}:
+        if _is_admin(ctx) or _is_company_leader(ctx):
+            return True
         owner_id = _record_owner(record)
         if owner_id == ctx["uid"] or (
             ctx["email"] and (getattr(record, "user_email", "") or "").lower() == ctx["email"]
