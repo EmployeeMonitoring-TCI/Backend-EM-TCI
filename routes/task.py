@@ -383,6 +383,20 @@ def create_leader_assignment(
         employee_user = _find_user(db, assigned_to_id)
         employee = user_to_api_dict(employee_user) if employee_user else {}
         assigned_to_email = str(employee.get("email") or "").strip().lower()
+        department_lead_id = (req.departmentLeadId or "").strip()
+        if department_lead_id:
+            lead_user = _find_user(db, department_lead_id)
+            department_lead = user_to_api_dict(lead_user) if lead_user else None
+            lead_role = str((department_lead or {}).get("role") or "").strip().lower().replace("_", "-")
+            if lead_role not in {"leader", "lead", "lead-department"}:
+                raise HTTPException(status_code=400, detail="Penerima harus merupakan akun Leader atau Lead Department terdaftar.")
+            if not department_id:
+                department_id = str(
+                    (department_lead or {}).get("departmentId")
+                    or (department_lead or {}).get("department")
+                    or (department_lead or {}).get("departmentName")
+                    or ""
+                ).strip()
     else:
         department_lead_id = (req.departmentLeadId or "").strip()
         if not department_lead_id:
